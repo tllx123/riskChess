@@ -1,0 +1,14 @@
+{
+  "name": "risk-chess",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "pnpm --parallel --filter @risk-chess/server --filter @risk-chess/web dev",
+    "build": "pnpm --filter @risk-chess/shared build && pnpm --filter @risk-chess/server build && pnpm --filter @risk-chess/web build",
+    "test": "pnpm --filter @risk-chess/server test",
+    "typecheck": "pnpm -r exec tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  }
+}

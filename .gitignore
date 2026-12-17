@@ -1,0 +1,16 @@
+node_modules/
+dist/
+build/
+.vite/
+*.log
+*.tsbuildinfo
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+.DS_Store
+apps/server/data/
+apps/server/apps/
+.env
+.env.local
+.env.*.local

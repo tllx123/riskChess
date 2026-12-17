@@ -1,0 +1,282 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', system-ui, sans-serif;
+    background-image:
+      radial-gradient(circle at 20% 18%, rgba(251, 191, 36, 0.14), transparent 42%),
+      radial-gradient(circle at 82% 80%, rgba(16, 185, 129, 0.12), transparent 45%),
+      linear-gradient(180deg, #faf3e4 0%, #f3e8d2 100%);
+    background-attachment: fixed;
+  }
+}
+
+/* 棋盘古卷纸张点阵质感 */
+.parchment-board {
+  background-color: #fbf5e8;
+  background-image:
+    radial-gradient(rgba(120, 83, 42, 0.08) 1px, transparent 1px),
+    radial-gradient(circle at 50% 45%, rgba(255, 251, 240, 0.9), rgba(238, 223, 195, 0.65));
+  background-size: 20px 20px, 100% 100%;
+}
+
+/* 飞线流动虚线动画 */
+@keyframes dashFlow {
+  to {
+    stroke-dashoffset: -36;
+  }
+}
+
+.slide-flow-line {
+  animation: dashFlow 1.2s linear infinite;
+}
+
+@keyframes shortcutFlow {
+  to {
+    stroke-dashoffset: -40;
+  }
+}
+
+.shortcut-flow-line {
+  animation: shortcutFlow 1s linear infinite;
+}
+
+@keyframes dicePop {
+  0% {
+    transform: translateY(-12px) rotate(-18deg) scale(1.16);
+  }
+  48% {
+    transform: translateY(2px) rotate(4deg) scale(1.08, 0.9);
+  }
+  78% {
+    transform: translateY(-2px) rotate(-2deg) scale(0.98, 1.03);
+  }
+  100% {
+    transform: translateY(0px) rotate(0deg) scale(1, 1);
+  }
+}
+
+.animate-dice-pop {
+  animation: dicePop 0.34s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* 移动端横向滑动条隐藏滚动条 */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* 3D 事件结果卡片翻转登场与悬浮、受击震动 */
+@keyframes card3dReveal {
+  0% {
+    opacity: 0;
+    transform: perspective(1200px) scale(0.72) rotateY(-68deg) rotateX(12deg);
+  }
+  58% {
+    opacity: 1;
+    transform: perspective(1200px) scale(1.04) rotateY(7deg) rotateX(-3deg);
+  }
+  100% {
+    opacity: 1;
+    transform: perspective(1200px) scale(1) rotateY(0deg) rotateX(0deg);
+  }
+}
+
+@keyframes card3dFloat {
+  0%, 100% {
+    transform: perspective(1200px) translateY(0px) rotateX(1.5deg);
+  }
+  50% {
+    transform: perspective(1200px) translateY(-6px) rotateX(-1.5deg);
+  }
+}
+
+@keyframes cardShake {
+  0%, 100% { transform: translateX(0); }
+  14% { transform: translateX(-8px) rotate(-1.5deg); }
+  30% { transform: translateX(8px) rotate(1.5deg); }
+  46% { transform: translateX(-5px) rotate(-1deg); }
+  62% { transform: translateX(5px) rotate(1deg); }
+  80% { transform: translateX(-2px); }
+}
+
+@keyframes pieceStepJump {
+  0% {
+    transform: translateY(0) scaleX(1.06) scaleY(0.92);
+  }
+  38% {
+    transform: translateY(-20px) scaleX(0.94) scaleY(1.1);
+  }
+  76% {
+    transform: translateY(0) scaleX(1.14) scaleY(0.84);
+  }
+  100% {
+    transform: translateY(0) scaleX(1) scaleY(1);
+  }
+}
+
+@keyframes pieceShadowPulse {
+  0% {
+    transform: translate(-50%, -50%) scale(1.05);
+    opacity: 0.4;
+  }
+  38% {
+    transform: translate(-50%, -50%) scale(0.55);
+    opacity: 0.16;
+  }
+  76% {
+    transform: translate(-50%, -50%) scale(1.22);
+    opacity: 0.45;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0.35;
+  }
+}
+
+@keyframes tileStepRipple {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+}
+
+@keyframes raySpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes diceRoll2d {
+  0% {
+    transform: translateY(0px) rotate(0deg) scale(1.04, 0.94);
+  }
+  25% {
+    transform: translateY(-14px) rotate(90deg) scale(0.95, 1.06);
+  }
+  50% {
+    transform: translateY(-2px) rotate(180deg) scale(1.05, 0.93);
+  }
+  75% {
+    transform: translateY(-11px) rotate(270deg) scale(0.96, 1.05);
+  }
+  100% {
+    transform: translateY(0px) rotate(360deg) scale(1.04, 0.94);
+  }
+}
+
+@keyframes diceRoll2dReverse {
+  0% {
+    transform: translateY(0px) rotate(0deg) scale(1.04, 0.94);
+  }
+  25% {
+    transform: translateY(-14px) rotate(-90deg) scale(0.95, 1.06);
+  }
+  50% {
+    transform: translateY(-2px) rotate(-180deg) scale(1.05, 0.93);
+  }
+  75% {
+    transform: translateY(-11px) rotate(-270deg) scale(0.96, 1.05);
+  }
+  100% {
+    transform: translateY(0px) rotate(-360deg) scale(1.04, 0.94);
+  }
+}
+
+@keyframes diceShadowBounce {
+  0%,
+  100% {
+    transform: scaleX(1.08) scaleY(1);
+    opacity: 0.72;
+  }
+  25% {
+    transform: scaleX(0.68) scaleY(0.8);
+    opacity: 0.32;
+  }
+  50% {
+    transform: scaleX(1.04) scaleY(1);
+    opacity: 0.68;
+  }
+  75% {
+    transform: scaleX(0.74) scaleY(0.85);
+    opacity: 0.38;
+  }
+}
+
+.animate-card-3d-reveal {
+  animation: card3dReveal 0.52s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-card-3d-float {
+  animation: card3dFloat 2.4s ease-in-out infinite;
+}
+
+.animate-card-shake {
+  animation: cardShake 0.58s ease-in-out;
+}
+
+.animate-piece-step-jump {
+  animation: pieceStepJump 0.32s cubic-bezier(0.25, 0.9, 0.35, 1);
+  transform-origin: bottom center;
+}
+
+.animate-piece-shadow-pulse {
+  animation: pieceShadowPulse 0.32s cubic-bezier(0.25, 0.9, 0.35, 1);
+}
+
+.animate-tile-ripple {
+  animation: tileStepRipple 0.45s ease-out forwards;
+}
+
+.animate-ray-spin {
+  animation: raySpin 16s linear infinite;
+}
+
+.animate-dice-roll-2d {
+  animation: diceRoll2d 0.34s linear infinite;
+}
+
+.animate-dice-roll-2d-reverse {
+  animation: diceRoll2dReverse 0.34s linear infinite;
+}
+
+.animate-dice-shadow-bounce {
+  animation: diceShadowBounce 0.34s linear infinite;
+}
+
+/* 移动端底部抽屉滑入与桌面端下拉菜单弹出动画 */
+@keyframes sheetSlideUp {
+  0% {
+    opacity: 0;
+    transform: translateY(28px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-sheet-up {
+  animation: sheetSlideUp 0.22s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes dropdownPop {
+  0% {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-dropdown-pop {
+  animation: dropdownPop 0.16s ease-out forwards;
+}
