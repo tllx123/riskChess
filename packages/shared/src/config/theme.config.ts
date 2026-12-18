@@ -1,4 +1,67 @@
-import type { BiomeId, FlightKind, ItemRarity } from '../types.js';
+import type { BiomeId, FlightKind, ItemRarity, TeamId } from '../types.js';
+
+/** 双人组队队伍 ID 顺序 */
+export const TEAM_IDS: TeamId[] = ['red', 'blue', 'emerald', 'violet'];
+
+/** 双人组队队伍视觉元数据声明 */
+export interface TeamMeta {
+  id: TeamId;
+  name: string;
+  shortName: string;
+  emoji: string;
+  color: string;
+  softBg: string;
+  borderColor: string;
+  badgeClass: string;
+  ringColor: string;
+}
+
+export const TEAM_META: Record<TeamId, TeamMeta> = {
+  red: {
+    id: 'red',
+    name: '红焰先锋队',
+    shortName: '红焰队',
+    emoji: '🔥',
+    color: '#DC2626',
+    softBg: 'bg-rose-50',
+    borderColor: '#FCA5A5',
+    badgeClass: 'bg-rose-100 text-rose-800 border-rose-300',
+    ringColor: 'rgba(220, 38, 38, 0.35)',
+  },
+  blue: {
+    id: 'blue',
+    name: '蓝星守护队',
+    shortName: '蓝星队',
+    emoji: '💠',
+    color: '#2563EB',
+    softBg: 'bg-blue-50',
+    borderColor: '#93C5FD',
+    badgeClass: 'bg-blue-100 text-blue-800 border-blue-300',
+    ringColor: 'rgba(37, 99, 235, 0.35)',
+  },
+  emerald: {
+    id: 'emerald',
+    name: '翠林游侠队',
+    shortName: '翠林队',
+    emoji: '🌿',
+    color: '#059669',
+    softBg: 'bg-emerald-50',
+    borderColor: '#6EE7B7',
+    badgeClass: 'bg-emerald-100 text-emerald-800 border-emerald-300',
+    ringColor: 'rgba(5, 150, 105, 0.35)',
+  },
+  violet: {
+    id: 'violet',
+    name: '紫晶星陨队',
+    shortName: '紫晶队',
+    emoji: '🔮',
+    color: '#7C3AED',
+    softBg: 'bg-violet-50',
+    borderColor: '#C4B5FD',
+    badgeClass: 'bg-violet-100 text-violet-800 border-violet-300',
+    ringColor: 'rgba(124, 58, 237, 0.35)',
+  },
+};
 
 /** 棋盘逻辑画布基准尺寸 */
 export const BOARD_WIDTH = 2200;

@@ -1,12 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   SHOP_ITEM_MAP,
+  SWAP_FINISH_SAFE_ZONE,
+  SWAP_SCROLL_MAX_DISTANCE,
   TACTIC_SLOT_LIMIT,
+  TEAM_BOND_MAX,
+  TEAM_META,
+  TEAM_ULTIMATE_PULL_BEHIND_STEPS,
+  TEAM_ULTIMATE_SUPPLY_CASH,
   type BroadcastEvent,
   type EventOutcomeCard,
   type GameActionPayload,
+  type GameState,
   type OwnedItem,
   type RoomState,
+  type TeamId,
 } from '@risk-chess/shared';
 import {
   Backpack,
@@ -17,10 +25,12 @@ import {
   Coins,
   Dices,
   FastForward,
+  HelpCircle,
   History,
   LogOut,
   Map as MapIcon,
   ShoppingBag,
+  Sparkles,
   Target,
   Users,
   Volume2,
@@ -32,6 +42,7 @@ import { type ActiveFlightAnim } from './FlightEffectsLayer';
 import { ShopModal } from './ShopModal';
 import { HazardModal } from './HazardModal';
 import { BroadcastOverlay, CodexModal, VictoryModal } from './GameOverlays';
+import { GameGuideModal } from './GameGuideModal';
 import { DiceOverlay, type DiceAnimPayload } from './DiceOverlay';
 import { EventCardOverlay } from './EventCardOverlay';
 import { PlayerAvatar } from './PlayerAvatar';
@@ -39,6 +50,19 @@ import { getDefenseCornerIcon, ItemDefenseBadges } from './ItemDefenseBadges';
 import { sound } from '../services/sound';
 
 const AI_SPEED_CYCLE: Array<1 | 1.5 | 2 | 3> = [1, 1.5, 2, 3];
+
+/** 收集当前尚未被前端消费的位移飞行队列（优先读取同批次 lastFlightBatch，按 seq 升序） */
+function collectUnconsumedFlights(game: GameState, lastSeq: number): ActiveFlightAnim[] {
+  const batch = game.lastFlightBatch;
+  if (batch && batch.length > 0) {
+    const newer = batch.filter((f) => f.seq > lastSeq).sort((a, b) => a.seq - b.seq);
+    if (newer.length > 0) return newer;
+  }
+  if (game.lastFlight && game.lastFlight.seq > lastSeq) {
+    return [game.lastFlight];
+  }
+  return [];
+}
 
 interface GameViewProps {
   room: RoomState;
@@ -67,6 +91,8 @@ export function GameView({
 
   const [muted, setMuted] = useState(sound.muted);
   const [showCodex, setShowCodex] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
+  const [showUltimateModal, setShowUltimateModal] = useState(false);
   const [shopMinimized, setShopMinimized] = useState(false);
   const [pendingActiveItem, setPendingActiveItem] = useState<OwnedItem | null>(null);
 
@@ -79,7 +105,7 @@ export function GameView({
   const [activeStepIndex, setActiveStepIndex] = useState<number | null>(null);
   const [stepDurationMs, setStepDurationMs] = useState<number>(380);
   const [activeFlight, setActiveFlight] = useState<ActiveFlightAnim | null>(null);
-  const [pendingFlight, setPendingFlight] = useState<ActiveFlightAnim | null>(null);
+  const [waitingFlights, setWaitingFlights] = useState<ActiveFlightAnim[]>([]);
   const [flightFocusIndex, setFlightFocusIndex] = useState<number | null>(null);
   const [activeEventCard, setActiveEventCard] = useState<EventOutcomeCard | null>(null);
   const [activeBroadcast, setActiveBroadcast] = useState<BroadcastEvent | null>(null);
@@ -91,19 +117,26 @@ export function GameView({
   );
 
   const isStepBlockingRef = useRef<boolean>(false);
+  const latestServerFlightSeq =
+    game.lastFlightBatch?.at(-1)?.seq ?? game.lastFlight?.seq ?? 0;
   const lastDiceSeqRef = useRef<number>(game.lastDice?.seq ?? 0);
   const lastWalkSeqRef = useRef<number>(game.lastWalk?.seq ?? 0);
-  const lastFlightSeqRef = useRef<number>(game.lastFlight?.seq ?? 0);
+  const lastFlightSeqRef = useRef<number>(latestServerFlightSeq);
   const lastCardSeqRef = useRef<number>(game.lastEventCard?.seq ?? 0);
   const lastBroadcastSeqRef = useRef<number>(game.lastBroadcast?.seq ?? 0);
   const walkTimersRef = useRef<number[]>([]);
   const cardTimerRef = useRef<number | null>(null);
   const flightTimerRef = useRef<number | null>(null);
-  const queuedFlightRef = useRef<ActiveFlightAnim | null>(null);
   const queuedCardRef = useRef<EventOutcomeCard | null>(null);
   const queuedBroadcastRef = useRef<BroadcastEvent | null>(null);
-  const pendingFlightRef = useRef<ActiveFlightAnim | null>(null);
+  const waitingFlightsRef = useRef<ActiveFlightAnim[]>([]);
+  const activeFlightRef = useRef<ActiveFlightAnim | null>(null);
   const activeEventCardRef = useRef<EventOutcomeCard | null>(null);
+
+  const syncWaitingFlights = (next: ActiveFlightAnim[]) => {
+    waitingFlightsRef.current = next;
+    setWaitingFlights(next);
+  };
 
   const clearWalkTimers = () => {
     for (const id of walkTimersRef.current) {
@@ -112,9 +145,13 @@ export function GameView({
     walkTimersRef.current = [];
   };
 
-  // 启动飞行动画并播放对应音效
+  // 启动飞行动画并播放对应音效（附带兜底定时器，防止后台标签页 rAF 节流卡死）
   const startFlight = (flight: ActiveFlightAnim) => {
-    if (flightTimerRef.current) window.clearTimeout(flightTimerRef.current);
+    if (flightTimerRef.current) {
+      window.clearTimeout(flightTimerRef.current);
+      flightTimerRef.current = null;
+    }
+    activeFlightRef.current = flight;
     setActiveFlight(flight);
     setFlightFocusIndex(flight.toIndex);
     if (flight.kind === 'slide_down' || flight.kind === 'return_start') {
@@ -123,12 +160,45 @@ export function GameView({
       sound.playSuccess();
     }
     flightTimerRef.current = window.setTimeout(() => {
-      setActiveFlight((cur) => (cur?.seq === flight.seq ? null : cur));
-      setFlightFocusIndex(null);
-    }, flight.durationMs + 100);
+      finishFlight(flight.seq);
+    }, flight.durationMs + 280);
   };
 
-  // 关闭事件卡片并在同批次原子衔接待播放的飞行事件
+  // 从待飞队列取出下一段飞行并起飞
+  const launchNextFlight = () => {
+    const queue = waitingFlightsRef.current;
+    if (queue.length === 0) {
+      activeFlightRef.current = null;
+      setActiveFlight(null);
+      setFlightFocusIndex(null);
+      return;
+    }
+    const [next, ...rest] = queue;
+    syncWaitingFlights(rest);
+    startFlight(next);
+  };
+
+  // 单段飞行完成回调：若后续还有连续飞行则无缝接续，否则彻底结束飞行阶段
+  const finishFlight = (seq: number) => {
+    if (activeFlightRef.current?.seq !== seq) return;
+    if (flightTimerRef.current) {
+      window.clearTimeout(flightTimerRef.current);
+      flightTimerRef.current = null;
+    }
+    if (
+      waitingFlightsRef.current.length > 0 &&
+      !isStepBlockingRef.current &&
+      activeEventCardRef.current === null
+    ) {
+      launchNextFlight();
+      return;
+    }
+    activeFlightRef.current = null;
+    setActiveFlight(null);
+    setFlightFocusIndex(null);
+  };
+
+  // 关闭事件卡片并在同批次原子衔接待播放的飞行队列
   const dismissEventCard = (expectedSeq?: number) => {
     if (expectedSeq !== undefined && activeEventCardRef.current?.seq !== expectedSeq) {
       return;
@@ -140,20 +210,15 @@ export function GameView({
     activeEventCardRef.current = null;
     setActiveEventCard(null);
 
-    const nextFlight = pendingFlightRef.current;
-    if (nextFlight) {
-      pendingFlightRef.current = null;
-      setPendingFlight(null);
-      startFlight(nextFlight);
+    if (activeFlightRef.current === null && waitingFlightsRef.current.length > 0) {
+      launchNextFlight();
     }
   };
 
-  // 触发走步结束后的效果演出：有事件卡时先弹卡，卡片关闭后再触发飞行动画
+  // 触发走步结束后的效果演出：有事件卡时先弹卡（待飞队列继续锁住起飞格），关卡后再起飞
   const triggerQueuedEffects = (speedOverride?: number) => {
     const qCard = queuedCardRef.current;
     queuedCardRef.current = null;
-    const qFlight = queuedFlightRef.current;
-    queuedFlightRef.current = null;
     const qBroadcast = queuedBroadcastRef.current;
     queuedBroadcastRef.current = null;
 
@@ -162,10 +227,6 @@ export function GameView({
     }
 
     if (qCard) {
-      if (qFlight) {
-        pendingFlightRef.current = qFlight;
-        setPendingFlight(qFlight);
-      }
       activeEventCardRef.current = qCard;
       setActiveEventCard(qCard);
       sound.playCardFlip();
@@ -179,28 +240,27 @@ export function GameView({
       return;
     }
 
-    if (qFlight) {
-      if (activeEventCardRef.current !== null) {
-        pendingFlightRef.current = qFlight;
-        setPendingFlight(qFlight);
-      } else {
-        startFlight(qFlight);
-      }
+    if (
+      activeEventCardRef.current === null &&
+      activeFlightRef.current === null &&
+      waitingFlightsRef.current.length > 0
+    ) {
+      launchNextFlight();
     }
   };
 
-  // 单一有序演出编排：3D 骰子 -> 棋子逐格跳步与落稳 -> 飞线 / 3D 事件结果卡 / 广播 -> 交互弹窗
+  // 单一有序演出编排：3D 骰子 -> 棋子逐格跳步与落稳 -> 3D 事件结果卡 / 广播 -> 逐段飞线 -> 交互弹窗
   useEffect(() => {
     const ld = game.lastDice;
     const lw = game.lastWalk;
-    const lf = game.lastFlight;
+    const newFlights = collectUnconsumedFlights(game, lastFlightSeqRef.current);
     const lc = game.lastEventCard;
     const lb = game.lastBroadcast;
 
     const hasNewDice = Boolean(ld && ld.seq !== lastDiceSeqRef.current);
     const hasWalkSeq = Boolean(lw && lw.seq !== lastWalkSeqRef.current);
     const hasNewWalk = Boolean(hasWalkSeq && lw && lw.path.length >= 2);
-    const hasNewFlight = Boolean(lf && lf.seq !== lastFlightSeqRef.current);
+    const hasNewFlight = newFlights.length > 0;
     const hasNewCard = Boolean(lc && lc.seq !== lastCardSeqRef.current);
     const hasNewBroadcast = Boolean(lb && lb.seq !== lastBroadcastSeqRef.current);
 
@@ -208,9 +268,8 @@ export function GameView({
 
     if (hasNewDice && ld) lastDiceSeqRef.current = ld.seq;
     if (hasWalkSeq && lw) lastWalkSeqRef.current = lw.seq;
-    if (hasNewFlight && lf) {
-      lastFlightSeqRef.current = lf.seq;
-      queuedFlightRef.current = lf;
+    if (hasNewFlight) {
+      lastFlightSeqRef.current = newFlights[newFlights.length - 1].seq;
     }
     if (hasNewCard && lc) {
       lastCardSeqRef.current = lc.seq;
@@ -231,10 +290,17 @@ export function GameView({
         window.clearTimeout(cardTimerRef.current);
         cardTimerRef.current = null;
       }
+      if (flightTimerRef.current) {
+        window.clearTimeout(flightTimerRef.current);
+        flightTimerRef.current = null;
+      }
       activeEventCardRef.current = null;
       setActiveEventCard(null);
-      pendingFlightRef.current = null;
-      setPendingFlight(null);
+      activeFlightRef.current = null;
+      setActiveFlight(null);
+      setFlightFocusIndex(null);
+      // 走步或投骰阶段就把本批次位移存入 state，避免期间棋子瞬移到目标落点
+      syncWaitingFlights(newFlights);
       isStepBlockingRef.current = true;
       setIsStepBlocking(true);
       setStepDurationMs(stepMs);
@@ -322,6 +388,15 @@ export function GameView({
       return;
     }
 
+    if (hasNewFlight) {
+      const existingSeqs = new Set(waitingFlightsRef.current.map((f) => f.seq));
+      const merged = [
+        ...waitingFlightsRef.current,
+        ...newFlights.filter((f) => !existingSeqs.has(f.seq) && activeFlightRef.current?.seq !== f.seq),
+      ];
+      syncWaitingFlights(merged);
+    }
+
     // 仅新产生飞线 / 事件卡 / 广播时：未在走步则立即播放，正在走步则继续在队列等走完释放
     if (!isStepBlockingRef.current) {
       triggerQueuedEffects(speed);
@@ -330,7 +405,7 @@ export function GameView({
   }, [
     game.lastDice?.seq,
     game.lastWalk?.seq,
-    game.lastFlight?.seq,
+    latestServerFlightSeq,
     game.lastEventCard?.seq,
     game.lastBroadcast?.seq,
   ]);
@@ -339,7 +414,8 @@ export function GameView({
     return () => {
       isStepBlockingRef.current = false;
       activeEventCardRef.current = null;
-      pendingFlightRef.current = null;
+      activeFlightRef.current = null;
+      waitingFlightsRef.current = [];
       clearWalkTimers();
       if (cardTimerRef.current) window.clearTimeout(cardTimerRef.current);
       if (flightTimerRef.current) window.clearTimeout(flightTimerRef.current);
@@ -356,9 +432,8 @@ export function GameView({
   const hasUnconsumedWalk = Boolean(
     game.lastWalk && game.lastWalk.seq !== lastWalkSeqRef.current && game.lastWalk.path.length >= 2
   );
-  const hasUnconsumedFlight = Boolean(
-    game.lastFlight && game.lastFlight.seq !== lastFlightSeqRef.current
-  );
+  const unconsumedFlights = collectUnconsumedFlights(game, lastFlightSeqRef.current);
+  const hasUnconsumedFlight = unconsumedFlights.length > 0;
   const hasUnconsumedCard = Boolean(
     game.lastEventCard && game.lastEventCard.seq !== lastCardSeqRef.current
   );
@@ -368,30 +443,28 @@ export function GameView({
   const modalBlocked =
     stepBlockingNow ||
     activeEventCard !== null ||
-    pendingFlight !== null ||
+    waitingFlights.length > 0 ||
     activeFlight !== null ||
     hasUnconsumedFlight ||
     hasUnconsumedCard;
 
-  // 在事件卡展示期间或待飞期间，将棋子视觉位置锁定在起飞点，避免未飞先瞬移到落点
+  // 全生命周期死锁起飞位置：走步期锁起点；卡片/等待/未消费期间按飞行顺序把涉事棋子全部锁在起飞格
   const effectiveVisualPositions: Record<string, number> = { ...visualPositions };
-  const lockedFlight =
-    pendingFlight ??
-    (!hasUnconsumedWalk && !walkingPlayerId && hasUnconsumedFlight ? game.lastFlight : null);
-  if (lockedFlight && !activeFlight) {
-    if (effectiveVisualPositions[lockedFlight.playerId] === undefined) {
-      effectiveVisualPositions[lockedFlight.playerId] = lockedFlight.fromIndex;
-    }
-    if (
-      lockedFlight.partnerId &&
-      typeof lockedFlight.partnerFromIndex === 'number' &&
-      effectiveVisualPositions[lockedFlight.partnerId] === undefined
-    ) {
-      effectiveVisualPositions[lockedFlight.partnerId] = lockedFlight.partnerFromIndex;
-    }
-  }
   if (hasUnconsumedWalk && game.lastWalk) {
     effectiveVisualPositions[game.lastWalk.playerId] = game.lastWalk.path[0];
+  }
+  const allQueuedFlights = [...waitingFlights, ...unconsumedFlights];
+  for (const f of allQueuedFlights) {
+    if (effectiveVisualPositions[f.playerId] === undefined) {
+      effectiveVisualPositions[f.playerId] = f.fromIndex;
+    }
+    if (
+      f.partnerId &&
+      typeof f.partnerFromIndex === 'number' &&
+      effectiveVisualPositions[f.partnerId] === undefined
+    ) {
+      effectiveVisualPositions[f.partnerId] = f.partnerFromIndex;
+    }
   }
 
   useEffect(() => {
@@ -460,6 +533,31 @@ export function GameView({
   const selectingBananaTile =
     pendingActiveItem !== null && pendingActiveDef?.targetType === 'tile';
 
+  const isTeamMode = game.config.teamMode === 'team_2v2';
+  const myTeamMeta = isTeamMode && me?.teamId ? TEAM_META[me.teamId] : null;
+  const myTeammate =
+    isTeamMode && me?.teamId
+      ? game.players.find((p) => p.id !== me.id && p.teamId === me.teamId) ?? null
+      : null;
+  const myBond = isTeamMode && me?.teamId ? game.teamBonds?.[me.teamId] : undefined;
+  const canCastUltimate = Boolean(
+    isTeamMode &&
+      me &&
+      !me.finishedAtFinish &&
+      isMyTurn &&
+      !modalBlocked &&
+      game.phase === 'TURN_ACTION' &&
+      myBond &&
+      myBond.energy >= TEAM_BOND_MAX
+  );
+  const allyRankPos = myTeammate
+    ? Math.round(game.nodes[myTeammate.position]?.progressRank ?? myTeammate.position)
+    : 0;
+  const windPullDiff = myTeammate ? Math.abs(myRankPos - allyRankPos) : 0;
+  const canWindPull = Boolean(
+    myTeammate && !myTeammate.finishedAtFinish && windPullDiff > TEAM_ULTIMATE_PULL_BEHIND_STEPS
+  );
+
   return (
     <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-[#F6EFE2]">
       {/* 超紧凑单行顶栏 */}
@@ -519,6 +617,15 @@ export function GameView({
                 </span>
               );
             })()}
+          <button
+            type="button"
+            onClick={() => setShowGuide(true)}
+            title="查看混战 / 双人组队玩法与本局选项说明"
+            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-amber-200 bg-white px-2 py-1 text-[11px] font-bold text-stone-700 hover:bg-amber-50 sm:px-2.5 sm:text-xs"
+          >
+            <HelpCircle className="h-3.5 w-3.5 text-amber-600" />
+            <span className="hidden sm:inline">玩法说明</span>
+          </button>
           <button
             type="button"
             onClick={() => setShowCodex(true)}
@@ -582,10 +689,10 @@ export function GameView({
               visualPositions={effectiveVisualPositions}
               focusPlayerId={
                 activeFlight?.playerId ??
-                pendingFlight?.playerId ??
+                waitingFlights[0]?.playerId ??
                 walkingPlayerId ??
                 (hasUnconsumedWalk ? game.lastWalk?.playerId : null) ??
-                (hasUnconsumedFlight ? game.lastFlight?.playerId : null) ??
+                unconsumedFlights[0]?.playerId ??
                 diceAnim?.playerId ??
                 currentPlayer?.id ??
                 null
@@ -597,6 +704,7 @@ export function GameView({
               stepDurationMs={stepDurationMs}
               flightFocusIndex={flightFocusIndex}
               selectingTileMode={selectingBananaTile}
+              onFlightComplete={finishFlight}
               onSelectTile={(nodeIdx) => {
                 if (pendingActiveItem) {
                   onAction({
@@ -609,6 +717,60 @@ export function GameView({
               }}
             />
           </div>
+
+          {isTeamMode && me && myTeamMeta && myBond && (
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-2xl border border-indigo-200/80 bg-gradient-to-r from-indigo-50/90 via-white to-amber-50/80 px-3 py-1.5 text-xs shadow-2xs">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-extrabold ${myTeamMeta.badgeClass}`}
+                >
+                  {myTeamMeta.emoji} {myTeamMeta.shortName}
+                </span>
+
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-bold text-indigo-900">
+                    羁绊 {myBond.energy}/{TEAM_BOND_MAX}
+                  </span>
+                  <div className="h-2 w-16 overflow-hidden rounded-full bg-indigo-100 sm:w-20">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-amber-500 transition-all duration-300"
+                      style={{
+                        width: `${Math.min(100, Math.round((myBond.energy / TEAM_BOND_MAX) * 100))}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+
+                {myBond.shieldCount > 0 && (
+                  <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10.5px] font-extrabold text-emerald-800">
+                    🛡️ 结界×{myBond.shieldCount}
+                  </span>
+                )}
+
+                {myTeammate && (
+                  <span className="truncate text-[11px] font-semibold text-stone-600">
+                    队友 {myTeammate.name} · 📍{allyRankPos}/{finishIdx} · 💰{myTeammate.cash} · 🛡️
+                    {myTeammate.inventory.length}
+                    {myTeammate.finishedAtFinish ? ' 👑已登顶' : ''}
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                disabled={!canCastUltimate}
+                onClick={() => setShowUltimateModal(true)}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-xl px-2.5 py-1 text-[11px] font-black transition ${
+                  canCastUltimate
+                    ? 'animate-pulse cursor-pointer bg-gradient-to-r from-violet-600 to-amber-500 text-white shadow-sm hover:brightness-105'
+                    : 'cursor-default bg-stone-100 text-stone-400'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>{myBond.energy >= TEAM_BOND_MAX ? '释放合体技' : '合体技蓄能'}</span>
+              </button>
+            </div>
+          )}
 
           {me && (
             <div className="flex shrink-0 items-center justify-between gap-2 rounded-2xl border border-amber-900/20 bg-white/95 px-3 py-2 shadow-sm">
@@ -653,7 +815,7 @@ export function GameView({
                 )}
 
                 {isMyTurn &&
-                  !stepBlockingNow &&
+                  !modalBlocked &&
                   game.phase === 'TURN_ACTION' &&
                   !me.usedActiveThisTurn &&
                   activeItemsCount > 0 && (
@@ -671,7 +833,7 @@ export function GameView({
                   )}
 
                 {isMyTurn &&
-                  !stepBlockingNow &&
+                  !modalBlocked &&
                   game.phase === 'TURN_ACTION' &&
                   game.config.shopTiming === 'anywhere' && (
                     <button
@@ -707,7 +869,7 @@ export function GameView({
                       <span>{game.phase === 'PREP_SHOP' ? '整备完毕' : '离开商店'}</span>
                     </button>
                   </div>
-                ) : isMyTurn && !stepBlockingNow && game.phase === 'TURN_ACTION' ? (
+                ) : isMyTurn && !modalBlocked && game.phase === 'TURN_ACTION' && !me.finishedAtFinish ? (
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
@@ -734,7 +896,7 @@ export function GameView({
                   </span>
                 ) : game.phase !== 'GAME_OVER' ? (
                   <span className="whitespace-nowrap rounded-xl bg-stone-100 px-3 py-2 text-[11px] font-semibold text-stone-500">
-                    {stepBlockingNow ? '🏃 行动演出中…' : `等待 ${currentPlayer?.name}…`}
+                    {modalBlocked ? '✨ 演出进行中…' : `等待 ${currentPlayer?.name}…`}
                   </span>
                 ) : null}
               </div>
@@ -814,6 +976,41 @@ export function GameView({
           <div className="min-h-0 flex-1 overflow-y-auto p-3">
             {rightTab === 'players' && (
               <div className="space-y-2">
+                {isTeamMode && (() => {
+                  const teamSummary = new Map<TeamId, { total: number; finished: number }>();
+                  for (const pl of game.players) {
+                    if (!pl.teamId) continue;
+                    const cur = teamSummary.get(pl.teamId) ?? { total: 0, finished: 0 };
+                    cur.total += Math.round(game.nodes[pl.position]?.progressRank ?? pl.position);
+                    if (pl.finishedAtFinish) cur.finished += 1;
+                    teamSummary.set(pl.teamId, cur);
+                  }
+                  return (
+                    <div className="grid grid-cols-2 gap-1.5 pb-1">
+                      {[...teamSummary.entries()].map(([tid, info]) => {
+                        const meta = TEAM_META[tid];
+                        const bondEnergy = game.teamBonds?.[tid]?.energy ?? 0;
+                        return (
+                          <div
+                            key={tid}
+                            className={`rounded-xl border px-2.5 py-1.5 text-[11px] ${meta.badgeClass}`}
+                          >
+                            <div className="flex items-center justify-between font-extrabold">
+                              <span>
+                                {meta.emoji} {meta.shortName}
+                              </span>
+                              <span>{info.total}格</span>
+                            </div>
+                            <div className="mt-0.5 flex items-center justify-between text-[10px] opacity-85">
+                              <span>羁绊 {bondEnergy}%</span>
+                              {info.finished > 0 && <span>👑 {info.finished}/2登顶</span>}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
                 {game.players.map((p, idx) => {
                   const isTurn =
                     game.phase !== 'PREP_SHOP' &&
@@ -822,6 +1019,7 @@ export function GameView({
                   const pNode = game.nodes[p.position];
                   const rankPos = Math.round(pNode?.progressRank ?? p.position);
                   const pct = Math.round((rankPos / Math.max(1, finishIdx)) * 100);
+                  const pTeamMeta = isTeamMode && p.teamId ? TEAM_META[p.teamId] : null;
                   return (
                     <div
                       key={p.id}
@@ -846,8 +1044,20 @@ export function GameView({
                             />
                           </span>
                           <div>
-                            <div className="flex items-center gap-1 text-xs font-bold text-stone-900">
+                            <div className="flex flex-wrap items-center gap-1 text-xs font-bold text-stone-900">
                               <span>{p.name}</span>
+                              {pTeamMeta && (
+                                <span
+                                  className={`rounded-full border px-1.5 py-0.2 text-[9.5px] font-extrabold ${pTeamMeta.badgeClass}`}
+                                >
+                                  {pTeamMeta.emoji}
+                                </span>
+                              )}
+                              {p.finishedAtFinish && (
+                                <span className="rounded bg-amber-200 px-1 py-0.2 text-[9.5px] font-extrabold text-amber-900">
+                                  👑先驱
+                                </span>
+                              )}
                               {game.phase === 'PREP_SHOP' && (
                                 <span className="text-[10px] text-emerald-700">
                                   {p.prepReady ? '✓就绪' : '选装中'}
@@ -1056,41 +1266,96 @@ export function GameView({
               </div>
             )}
 
-            {pendingActiveDef.targetType === 'player' && (
-              <div className="mt-4 space-y-2">
-                {game.players
-                  .filter((p) => p.id !== me?.id)
-                  .map((opp) => (
-                    <button
-                      key={opp.id}
-                      type="button"
-                      onClick={() => {
-                        onAction({
-                          type: 'USE_ITEM',
-                          instanceId: pendingActiveItem.instanceId,
-                          targetPlayerId: opp.id,
-                        });
-                        setPendingActiveItem(null);
-                      }}
-                      className="flex w-full cursor-pointer items-center justify-between rounded-xl border border-stone-200 bg-stone-50 px-3.5 py-2.5 text-xs font-bold hover:border-rose-400 hover:bg-rose-50"
-                    >
-                      <span className="flex items-center gap-2">
-                        <span
-                          className="flex h-6 w-6 items-center justify-center rounded-full text-white"
-                          style={{ backgroundColor: opp.color }}
+            {pendingActiveDef.targetType === 'player' && (() => {
+              const isSwap = pendingActiveDef.activeEffect === 'swap_scroll';
+              const candidates = game.players.filter((p) => {
+                if (p.id === me?.id || p.finishedAtFinish || p.position === finishIdx) return false;
+                if (
+                  isTeamMode &&
+                  me?.teamId &&
+                  p.teamId === me.teamId &&
+                  pendingActiveDef.activeEffect !== 'swap_scroll'
+                ) {
+                  return false;
+                }
+                return true;
+              });
+              return (
+                <div className="mt-4 space-y-2">
+                  {isSwap && (
+                    <div className="rounded-xl border border-indigo-200 bg-indigo-50/80 px-3 py-2 text-[11px] font-semibold text-indigo-900">
+                      🛡️ 射程 ≤ {SWAP_SCROLL_MAX_DISTANCE} 格 · 距终点 ≤ {SWAP_FINISH_SAFE_ZONE} 格保护区免疫 · 换位后直接结束本回合
+                    </div>
+                  )}
+                  {candidates.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-stone-200 py-4 text-center text-xs text-stone-400">
+                      当前场上暂无可指定的目标玩家
+                    </div>
+                  ) : (
+                    candidates.map((opp) => {
+                      const isAlly = isTeamMode && me?.teamId && opp.teamId === me.teamId;
+                      const oppRank = Math.round(game.nodes[opp.position]?.progressRank ?? opp.position);
+                      const dist = Math.abs(myRankPos - oppRank);
+                      const distToFinish = finishIdx - oppRank;
+                      const inFinishSafeZone = isSwap && distToFinish <= SWAP_FINISH_SAFE_ZONE;
+                      const outOfRange = isSwap && dist > SWAP_SCROLL_MAX_DISTANCE;
+                      const swapDisabled = inFinishSafeZone || outOfRange;
+                      return (
+                        <button
+                          key={opp.id}
+                          type="button"
+                          disabled={swapDisabled}
+                          onClick={() => {
+                            onAction({
+                              type: 'USE_ITEM',
+                              instanceId: pendingActiveItem.instanceId,
+                              targetPlayerId: opp.id,
+                            });
+                            setPendingActiveItem(null);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-bold transition ${
+                            swapDisabled
+                              ? 'cursor-not-allowed border-stone-200 bg-stone-100/80 text-stone-400 opacity-70'
+                              : isAlly
+                              ? 'cursor-pointer border-indigo-300 bg-indigo-50/70 hover:bg-indigo-100'
+                              : 'cursor-pointer border-stone-200 bg-stone-50 hover:border-rose-400 hover:bg-rose-50'
+                          }`}
                         >
-                          {opp.avatar}
-                        </span>
-                        {opp.name}
-                      </span>
-                      <span className="text-stone-500">
-                        进度 {Math.round(game.nodes[opp.position]?.progressRank ?? opp.position)} · 装{' '}
-                        {opp.inventory.length}+{opp.tacticCards?.length ?? 0}
-                      </span>
-                    </button>
-                  ))}
-              </div>
-            )}
+                          <span className="flex min-w-0 items-center gap-2">
+                            <span
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-white"
+                              style={{ backgroundColor: opp.color }}
+                            >
+                              {opp.avatar}
+                            </span>
+                            <span className="truncate">{opp.name}</span>
+                            {isAlly && (
+                              <span className="shrink-0 rounded bg-indigo-200 px-1.5 py-0.2 text-[10px] font-extrabold text-indigo-900">
+                                🤝 队友战术换位
+                              </span>
+                            )}
+                            {inFinishSafeZone && (
+                              <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.2 text-[10px] font-extrabold text-amber-800">
+                                🛡️ 终点{SWAP_FINISH_SAFE_ZONE}格保护
+                              </span>
+                            )}
+                            {!inFinishSafeZone && outOfRange && (
+                              <span className="shrink-0 rounded bg-stone-200 px-1.5 py-0.2 text-[10px] font-extrabold text-stone-600">
+                                📏 超出{SWAP_SCROLL_MAX_DISTANCE}格射程(距{dist}格)
+                              </span>
+                            )}
+                          </span>
+                          <span className="shrink-0 whitespace-nowrap text-stone-500">
+                            {isSwap ? `距 ${dist} 格 · ` : ''}进度 {oppRank} · 装{' '}
+                            {opp.inventory.length}+{opp.tacticCards?.length ?? 0}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              );
+            })()}
 
             <button
               type="button"
@@ -1121,6 +1386,10 @@ export function GameView({
             sound.playBuy();
             onAction({ type: 'SHOP_REFRESH' });
           }}
+          onTeamTransferCash={() => {
+            sound.playBuy();
+            onAction({ type: 'TEAM_TRANSFER_CASH' });
+          }}
           onMinimize={() => setShopMinimized(true)}
           onDone={() => {
             setShopMinimized(false);
@@ -1129,7 +1398,108 @@ export function GameView({
         />
       )}
 
-      {/* 危机、岔路、同格碰撞、贪心连掷、滑梯钩爪全交互决策中心 */}
+      {/* 双人合体技 3 选 1 面板 */}
+      {showUltimateModal && canCastUltimate && myTeamMeta && (
+        <div
+          onClick={() => setShowUltimateModal(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/65 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md overflow-hidden rounded-2xl border-2 border-amber-400 bg-[#FFFDF8] shadow-2xl"
+          >
+            <div className="bg-gradient-to-r from-violet-700 via-indigo-700 to-amber-600 px-5 py-4 text-white">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-amber-200">
+                <Sparkles className="h-4 w-4" />
+                {myTeamMeta.emoji} {myTeamMeta.name} · 羁绊已满 100
+              </div>
+              <h3 className="mt-1 text-lg font-black">发动双人合体技（3 选 1）</h3>
+              <p className="text-xs text-indigo-100">
+                释放后消耗 100 点羁绊能量，且不占用本回合掷骰行动！
+              </p>
+            </div>
+
+            <div className="space-y-2.5 p-4 sm:p-5">
+              <button
+                type="button"
+                onClick={() => {
+                  sound.playSuccess();
+                  onAction({ type: 'TEAM_ULTIMATE', kind: 'team_shield' });
+                  setShowUltimateModal(false);
+                }}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border-2 border-emerald-400 bg-emerald-50 p-3 text-left transition hover:bg-emerald-100"
+              >
+                <div>
+                  <div className="text-sm font-black text-emerald-950">🛡️ 秘境双人结界</div>
+                  <div className="text-[11px] text-emerald-800">
+                    全队立刻获得 2 层自动护盾，抵挡 1~2★ 危机或滑梯坠落
+                  </div>
+                </div>
+                <span className="shrink-0 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-bold text-white">
+                  激活
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!canWindPull}
+                onClick={() => {
+                  sound.playSuccess();
+                  onAction({ type: 'TEAM_ULTIMATE', kind: 'wind_pull' });
+                  setShowUltimateModal(false);
+                }}
+                className={`flex w-full items-center justify-between gap-2 rounded-xl border-2 p-3 text-left transition ${
+                  canWindPull
+                    ? 'cursor-pointer border-sky-400 bg-sky-50 hover:bg-sky-100'
+                    : 'cursor-not-allowed border-stone-200 bg-stone-50 opacity-55'
+                }`}
+              >
+                <div>
+                  <div className="text-sm font-black text-sky-950">🚀 疾风牵引</div>
+                  <div className="text-[11px] text-sky-800">
+                    {canWindPull
+                      ? `将落后队友飞拉至领先者身后 ${TEAM_ULTIMATE_PULL_BEHIND_STEPS} 格（当前距 ${windPullDiff} 格）`
+                      : `需要双方未登顶且进度差 > ${TEAM_ULTIMATE_PULL_BEHIND_STEPS} 格才可发动`}
+                  </div>
+                </div>
+                <span className="shrink-0 rounded-lg bg-sky-600 px-2.5 py-1 text-xs font-bold text-white">
+                  牵引
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  sound.playSuccess();
+                  onAction({ type: 'TEAM_ULTIMATE', kind: 'supply_drop' });
+                  setShowUltimateModal(false);
+                }}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border-2 border-amber-400 bg-amber-50 p-3 text-left transition hover:bg-amber-100"
+              >
+                <div>
+                  <div className="text-sm font-black text-amber-950">💰 公会补给空投</div>
+                  <div className="text-[11px] text-amber-800">
+                    全队每人立刻 +{TEAM_ULTIMATE_SUPPLY_CASH} 金币，并各随机获得 1 张战术秘卡
+                  </div>
+                </div>
+                <span className="shrink-0 rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-bold text-white">
+                  空投
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowUltimateModal(false)}
+                className="w-full cursor-pointer rounded-xl bg-stone-100 py-2 text-xs font-bold text-stone-600 hover:bg-stone-200"
+              >
+                暂不释放
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 危机、岔路、同格碰撞、同格集结、先驱守望、贪心连掷、滑梯钩爪全交互决策中心 */}
       {me && !modalBlocked && (
         <HazardModal
           game={game}
@@ -1153,6 +1523,20 @@ export function GameView({
           onResolvePushLuck={(push) =>
             onAction({ type: 'RESOLVE_PUSH_LUCK', push })
           }
+          onResolveAllyMeet={(payload) =>
+            onAction({
+              type: 'RESOLVE_ALLY_MEET',
+              choice: payload.choice,
+              instanceId: payload.instanceId,
+            })
+          }
+          onResolvePioneerAssist={(payload) =>
+            onAction({
+              type: 'RESOLVE_PIONEER_ASSIST',
+              choice: payload.choice,
+              instanceId: payload.instanceId,
+            })
+          }
         />
       )}
 
@@ -1162,16 +1546,23 @@ export function GameView({
       {/* 全事件 3D 立体结果卡片舞台 */}
       <EventCardOverlay
         card={activeEventCard}
-        hasPendingFlight={pendingFlight !== null}
+        hasPendingFlight={waitingFlights.length > 0}
         onDismiss={() => dismissEventCard()}
       />
 
       <BroadcastOverlay broadcast={activeBroadcast} />
 
       {showCodex && <CodexModal onClose={() => setShowCodex(false)} />}
+      {showGuide && (
+        <GameGuideModal
+          config={game.config}
+          initialTab="all"
+          onClose={() => setShowGuide(false)}
+        />
+      )}
 
       {!modalBlocked && (
-        <VictoryModal game={game} isHost={isHost} onRestart={onRestart} />
+        <VictoryModal game={game} isHost={isHost} onRestart={onRestart} onLeave={onLeave} />
       )}
     </div>
   );

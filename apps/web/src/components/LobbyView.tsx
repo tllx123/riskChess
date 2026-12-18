@@ -8,21 +8,30 @@ import {
   PLAYER_AVATARS,
   PLAYER_COLOR_OPTIONS,
   SHOP_TIMING_LABELS,
+  TEAM_META,
+  TEAM_MODE_LABELS,
+  TEAM_WIN_RULE_LABELS,
+  getActiveTeamIds,
+  validateTeam2v2Roster,
   type GameConfig,
   type PlayerProfileInfo,
   type PublicRoomSummary,
   type RoomState,
+  type TeamId,
 } from '@risk-chess/shared';
 import {
+  BookOpen,
   Bot,
   Camera,
   Compass,
   Copy,
   Crown,
   Eye,
+  HelpCircle,
   Play,
   Plus,
   RefreshCw,
+  Shuffle,
   SlidersHorizontal,
   Trash2,
   Trophy,
@@ -33,6 +42,7 @@ import {
 } from 'lucide-react';
 import { PlayerAvatar } from './PlayerAvatar';
 import { LeaderboardModal } from './LeaderboardModal';
+import { GameGuideModal, type GameGuideTab } from './GameGuideModal';
 import { CustomSelect, type CustomSelectOption } from './CustomSelect';
 import { compressStaticAvatarFile } from '../utils/avatarImage';
 
@@ -125,6 +135,17 @@ const AI_SPEED_OPTIONS: Array<CustomSelectOption<1 | 1.5 | 2 | 3>> = [
   { value: 3, label: 'AI 3x 速', description: '极速略过 AI 思考等待，瞬间轮到自己' },
 ];
 
+const TEAM_WIN_RULE_OPTIONS: Array<CustomSelectOption<GameConfig['teamWinRule']>> = (
+  Object.entries(TEAM_WIN_RULE_LABELS) as Array<
+    [GameConfig['teamWinRule'], { name: string; desc: string }]
+  >
+).map(([k, v]) => ({
+  value: k,
+  label: v.name,
+  badge: k === 'both_finish' ? '推荐' : undefined,
+  description: v.desc,
+}));
+
 const LOCAL_PROFILE_KEY = 'risk_chess_profile_v1';
 
 interface LocalProfileCache {
@@ -172,6 +193,8 @@ interface LobbyViewProps {
   }) => void;
   onUpdateConfig: (patch: Partial<GameConfig>) => void;
   onApplyPreset: (presetId: string) => void;
+  onSetTeam?: (targetSlotId: string | undefined, teamId: TeamId) => void;
+  onRandomizeTeams?: () => void;
   onStartGame: () => void;
 }
 
@@ -190,6 +213,8 @@ export function LobbyView({
   onUpdatePlayer,
   onUpdateConfig,
   onApplyPreset,
+  onSetTeam,
+  onRandomizeTeams,
   onStartGame,
 }: LobbyViewProps) {
   const cached = loadLocalProfile();
@@ -201,7 +226,14 @@ export function LobbyView({
   const [profileInfo, setProfileInfo] = useState<PlayerProfileInfo | null>(null);
   const [avatarUploadError, setAvatarUploadError] = useState<string | null>(null);
   const [showLeaderboard, setShowLeaderboard] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [guideTab, setGuideTab] = useState<GameGuideTab>('all');
   const [joinCode, setJoinCode] = useState('');
+
+  const openGuide = (tab: GameGuideTab = 'all') => {
+    setGuideTab(tab);
+    setGuideOpen(true);
+  };
   const [publicRooms, setPublicRooms] = useState<PublicRoomSummary[]>([]);
   const [loadingRooms, setLoadingRooms] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -326,7 +358,15 @@ export function LobbyView({
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2 text-xs font-semibold">
+        <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+          <button
+            type="button"
+            onClick={() => openGuide('all')}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-amber-200 bg-white px-3 py-1.5 font-extrabold text-stone-700 shadow-2xs transition hover:border-amber-400 hover:bg-amber-50 hover:text-amber-900"
+          >
+            <BookOpen className="h-3.5 w-3.5 text-amber-600" />
+            玩法介绍
+          </button>
           <button
             type="button"
             onClick={() => setShowLeaderboard(true)}
@@ -558,6 +598,11 @@ export function LobbyView({
                         <span className="text-sm font-bold text-stone-900">
                           {r.hostName} 的探险队
                         </span>
+                        {r.teamMode === 'team_2v2' && (
+                          <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-extrabold text-indigo-800">
+                            🤝 2v2组队
+                          </span>
+                        )}
                         <span
                           className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
                             r.status === 'lobby'
@@ -631,208 +676,344 @@ export function LobbyView({
               </button>
             </div>
 
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-bold text-stone-800">
                 探险小队席位（{room.slots.length}/8）
               </h2>
-              {isHost && room.slots.length < 8 && (
-                <button
-                  type="button"
-                  onClick={onAddAI}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-sky-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-sky-500"
-                >
-                  <Bot className="h-3.5 w-3.5" />+ 添加 AI
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {isHost && room.config.teamMode === 'team_2v2' && onRandomizeTeams && (
+                  <button
+                    type="button"
+                    onClick={onRandomizeTeams}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-bold text-indigo-800 hover:bg-indigo-100"
+                  >
+                    <Shuffle className="h-3.5 w-3.5" />
+                    随机分队
+                  </button>
+                )}
+                {isHost && room.slots.length < 8 && (
+                  <button
+                    type="button"
+                    onClick={onAddAI}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-xl bg-sky-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-sky-500"
+                  >
+                    <Bot className="h-3.5 w-3.5" />+ 添加 AI
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="space-y-2.5">
-              {room.slots.map((slot) => {
-                const isMe = slot.slotId === mySlotId;
-                const canEdit = isMe || isHost;
-                const usedColors = new Set(
-                  room.slots.filter((s) => s.slotId !== slot.slotId).map((s) => s.color)
-                );
-                return (
-                  <div
-                    key={slot.slotId}
-                    className={`rounded-xl border p-3 ${
-                      isMe ? 'border-amber-400 bg-amber-50/55' : 'border-stone-200 bg-stone-50/60'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2.5">
-                        <span
-                          className="flex h-10 w-10 items-center justify-center rounded-full border-2 border-white p-0.5 shadow"
-                          style={{ backgroundColor: slot.color }}
+            {(() => {
+              const isTeamMode = room.config.teamMode === 'team_2v2';
+              const activeTeams = isTeamMode ? getActiveTeamIds(Math.max(4, room.slots.length)) : [];
+              const rosterCheck = isTeamMode ? validateTeam2v2Roster(room.slots) : { ok: true as const, teamCount: 0 };
+
+              return (
+                <>
+                  {isTeamMode && (
+                    <div
+                      className={`rounded-xl border px-3 py-2 text-[11px] font-semibold ${
+                        rosterCheck.ok
+                          ? 'border-indigo-200 bg-indigo-50/75 text-indigo-800'
+                          : 'border-amber-300 bg-amber-50 text-amber-900'
+                      }`}
+                    >
+                      {rosterCheck.ok
+                        ? `🤝 双人组队已就绪：共 ${rosterCheck.teamCount} 支队伍，每队 2 人！`
+                        : `⚠️ ${rosterCheck.reason}`}
+                    </div>
+                  )}
+
+                  <div className="space-y-2.5">
+                    {room.slots.map((slot) => {
+                      const isMe = slot.slotId === mySlotId;
+                      const canEdit = isMe || isHost;
+                      const usedColors = new Set(
+                        room.slots.filter((s) => s.slotId !== slot.slotId).map((s) => s.color)
+                      );
+                      const slotTeamMeta = slot.teamId ? TEAM_META[slot.teamId] : null;
+                      return (
+                        <div
+                          key={slot.slotId}
+                          className={`rounded-xl border p-3 ${
+                            isMe ? 'border-amber-400 bg-amber-50/55' : 'border-stone-200 bg-stone-50/60'
+                          }`}
                         >
-                          <PlayerAvatar
-                            avatarEmoji={slot.avatar}
-                            avatarImage={slot.avatarImage}
-                            alt={slot.name}
-                            className="h-full w-full"
-                            emojiClassName="text-lg"
-                          />
-                        </span>
-                        <div>
-                          <div className="flex items-center gap-1.5 text-sm font-bold text-stone-900">
-                            <span>{slot.name}</span>
-                            {slot.isHost && <Crown className="h-3.5 w-3.5 text-amber-500" />}
-                            {isMe && (
-                              <span className="rounded bg-amber-200 px-1.5 py-0.5 text-[10px] text-amber-900">
-                                我
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2.5">
+                              <span
+                                className="flex h-10 w-10 items-center justify-center rounded-full border-2 border-white p-0.5 shadow"
+                                style={{ backgroundColor: slot.color }}
+                              >
+                                <PlayerAvatar
+                                  avatarEmoji={slot.avatar}
+                                  avatarImage={slot.avatarImage}
+                                  alt={slot.name}
+                                  className="h-full w-full"
+                                  emojiClassName="text-lg"
+                                />
                               </span>
+                              <div>
+                                <div className="flex flex-wrap items-center gap-1.5 text-sm font-bold text-stone-900">
+                                  <span>{slot.name}</span>
+                                  {slot.isHost && <Crown className="h-3.5 w-3.5 text-amber-500" />}
+                                  {isMe && (
+                                    <span className="rounded bg-amber-200 px-1.5 py-0.5 text-[10px] text-amber-900">
+                                      我
+                                    </span>
+                                  )}
+                                  {isTeamMode && slotTeamMeta && (
+                                    <span
+                                      className={`rounded-full border px-2 py-0.5 text-[10px] font-extrabold ${slotTeamMeta.badgeClass}`}
+                                    >
+                                      {slotTeamMeta.emoji} {slotTeamMeta.shortName}
+                                    </span>
+                                  )}
+                                </div>
+                                {slot.isAI ? (
+                                  <button
+                                    type="button"
+                                    disabled={!isHost}
+                                    onClick={() => onCycleAI(slot.slotId)}
+                                    title={isHost ? '点击切换 AI 性格' : undefined}
+                                    className={`mt-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                      AI_PERSONALITY_META[slot.aiPersonality].badgeClass
+                                    } ${isHost ? 'cursor-pointer hover:opacity-80' : ''}`}
+                                  >
+                                    {AI_PERSONALITY_META[slot.aiPersonality].emoji}{' '}
+                                    {AI_PERSONALITY_META[slot.aiPersonality].label}
+                                    {isHost ? ' (点击切换)' : ''}
+                                  </button>
+                                ) : (
+                                  <span className="text-[11px] text-stone-500">
+                                    {slot.connected ? '在线探险家' : '离线重连中'}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {isHost && !slot.isHost && (
+                              <button
+                                type="button"
+                                onClick={() => onRemoveSlot(slot.slotId)}
+                                className="cursor-pointer rounded-lg p-1.5 text-stone-400 hover:bg-rose-100 hover:text-rose-600"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
                             )}
                           </div>
-                          {slot.isAI ? (
-                            <button
-                              type="button"
-                              disabled={!isHost}
-                              onClick={() => onCycleAI(slot.slotId)}
-                              title={isHost ? '点击切换 AI 性格' : undefined}
-                              className={`mt-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                                AI_PERSONALITY_META[slot.aiPersonality].badgeClass
-                              } ${isHost ? 'cursor-pointer hover:opacity-80' : ''}`}
-                            >
-                              {AI_PERSONALITY_META[slot.aiPersonality].emoji}{' '}
-                              {AI_PERSONALITY_META[slot.aiPersonality].label}
-                              {isHost ? ' (点击切换)' : ''}
-                            </button>
-                          ) : (
-                            <span className="text-[11px] text-stone-500">
-                              {slot.connected ? '在线探险家' : '离线重连中'}
-                            </span>
+
+                          {/* 组队切换队伍徽章 */}
+                          {isTeamMode && canEdit && onSetTeam && (
+                            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                              <span className="mr-0.5 text-[10px] font-semibold text-stone-500">
+                                队伍:
+                              </span>
+                              {activeTeams.map((tid) => {
+                                const meta = TEAM_META[tid];
+                                const active = slot.teamId === tid;
+                                return (
+                                  <button
+                                    key={tid}
+                                    type="button"
+                                    onClick={() => onSetTeam(isHost ? slot.slotId : undefined, tid)}
+                                    className={`cursor-pointer rounded-full border px-2 py-0.5 text-[10px] font-bold transition ${
+                                      active
+                                        ? `${meta.badgeClass} ring-2 ring-amber-400/70`
+                                        : 'border-stone-200 bg-white text-stone-500 hover:border-stone-400'
+                                    }`}
+                                  >
+                                    {meta.emoji} {meta.shortName}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {/* 棋子代表色 + 我的房间内换头像 */}
+                          {canEdit && (
+                            <div className="mt-2.5 space-y-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="mr-1 text-[10px] font-semibold text-stone-500">
+                                  棋色:
+                                </span>
+                                {PLAYER_COLOR_OPTIONS.map((opt) => {
+                                  const selected = slot.color === opt.color;
+                                  const taken = usedColors.has(opt.color);
+                                  return (
+                                    <button
+                                      key={opt.color}
+                                      type="button"
+                                      disabled={taken}
+                                      title={taken ? `${opt.name}已被选用` : opt.name}
+                                      onClick={() =>
+                                        onUpdatePlayer({ targetSlotId: slot.slotId, color: opt.color })
+                                      }
+                                      className={`h-5 w-5 rounded-full border transition ${
+                                        selected
+                                          ? 'scale-115 border-stone-900 ring-2 ring-amber-400'
+                                          : taken
+                                          ? 'cursor-not-allowed border-stone-200 opacity-25'
+                                          : 'cursor-pointer border-white hover:scale-110'
+                                      }`}
+                                      style={{ backgroundColor: opt.color }}
+                                    />
+                                  );
+                                })}
+                              </div>
+
+                              {isMe && (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-[10px] font-semibold text-stone-500">
+                                    换头像:
+                                  </span>
+                                  <input
+                                    ref={roomFileInputRef}
+                                    type="file"
+                                    accept="image/png,image/jpeg,image/webp"
+                                    className="hidden"
+                                    onChange={(e) => {
+                                      const f = e.target.files?.[0];
+                                      e.target.value = '';
+                                      void handleAvatarFileSelected(f, true);
+                                    }}
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => roomFileInputRef.current?.click()}
+                                    className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900 hover:bg-amber-200"
+                                  >
+                                    <Camera className="h-3 w-3" />
+                                    上传照片
+                                  </button>
+                                  {PLAYER_AVATARS.slice(0, 6).map((av) => (
+                                    <button
+                                      key={av}
+                                      type="button"
+                                      onClick={() => {
+                                        setPlayerAvatar(av);
+                                        setPlayerAvatarImage(null);
+                                        void syncProfile({
+                                          name: playerName,
+                                          avatar: av,
+                                          avatarImage: null,
+                                        });
+                                        onUpdatePlayer({
+                                          targetSlotId: slot.slotId,
+                                          avatar: av,
+                                          avatarImage: null,
+                                        });
+                                      }}
+                                      className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border text-xs ${
+                                        !slot.avatarImage && slot.avatar === av
+                                          ? 'border-amber-500 bg-amber-100'
+                                          : 'border-stone-200 bg-white hover:bg-stone-100'
+                                      }`}
+                                    >
+                                      {av}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
                           )}
                         </div>
-                      </div>
-
-                      {isHost && !slot.isHost && (
-                        <button
-                          type="button"
-                          onClick={() => onRemoveSlot(slot.slotId)}
-                          className="cursor-pointer rounded-lg p-1.5 text-stone-400 hover:bg-rose-100 hover:text-rose-600"
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      )}
-                    </div>
-
-                    {/* 棋子代表色 + 我的房间内换头像 */}
-                    {canEdit && (
-                      <div className="mt-2.5 space-y-2">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="mr-1 text-[10px] font-semibold text-stone-500">
-                            棋色:
-                          </span>
-                          {PLAYER_COLOR_OPTIONS.map((opt) => {
-                            const selected = slot.color === opt.color;
-                            const taken = usedColors.has(opt.color);
-                            return (
-                              <button
-                                key={opt.color}
-                                type="button"
-                                disabled={taken}
-                                title={taken ? `${opt.name}已被选用` : opt.name}
-                                onClick={() =>
-                                  onUpdatePlayer({ targetSlotId: slot.slotId, color: opt.color })
-                                }
-                                className={`h-5 w-5 rounded-full border transition ${
-                                  selected
-                                    ? 'scale-115 border-stone-900 ring-2 ring-amber-400'
-                                    : taken
-                                    ? 'cursor-not-allowed border-stone-200 opacity-25'
-                                    : 'cursor-pointer border-white hover:scale-110'
-                                }`}
-                                style={{ backgroundColor: opt.color }}
-                              />
-                            );
-                          })}
-                        </div>
-
-                        {isMe && (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-[10px] font-semibold text-stone-500">
-                              换头像:
-                            </span>
-                            <input
-                              ref={roomFileInputRef}
-                              type="file"
-                              accept="image/png,image/jpeg,image/webp"
-                              className="hidden"
-                              onChange={(e) => {
-                                const f = e.target.files?.[0];
-                                e.target.value = '';
-                                void handleAvatarFileSelected(f, true);
-                              }}
-                            />
-                            <button
-                              type="button"
-                              onClick={() => roomFileInputRef.current?.click()}
-                              className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900 hover:bg-amber-200"
-                            >
-                              <Camera className="h-3 w-3" />
-                              上传照片
-                            </button>
-                            {PLAYER_AVATARS.slice(0, 6).map((av) => (
-                              <button
-                                key={av}
-                                type="button"
-                                onClick={() => {
-                                  setPlayerAvatar(av);
-                                  setPlayerAvatarImage(null);
-                                  void syncProfile({
-                                    name: playerName,
-                                    avatar: av,
-                                    avatarImage: null,
-                                  });
-                                  onUpdatePlayer({
-                                    targetSlotId: slot.slotId,
-                                    avatar: av,
-                                    avatarImage: null,
-                                  });
-                                }}
-                                className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border text-xs ${
-                                  !slot.avatarImage && slot.avatar === av
-                                    ? 'border-amber-500 bg-amber-100'
-                                    : 'border-stone-200 bg-white hover:bg-stone-100'
-                                }`}
-                              >
-                                {av}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
+                      );
+                    })}
                   </div>
-                );
-              })}
-            </div>
 
-            {isHost ? (
-              <button
-                type="button"
-                disabled={room.slots.length < 2}
-                onClick={onStartGame}
-                className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 py-3.5 text-sm font-black text-white shadow-lg transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
-              >
-                <Play className="h-4 w-4 fill-current" />
-                {room.slots.length < 2 ? '至少需要 2 名玩家（可加 AI）' : '立即发车！开启秘境冒险'}
-              </button>
-            ) : (
-              <div className="rounded-xl bg-stone-100 py-3 text-center text-xs font-semibold text-stone-600">
-                等待房主配置规则并开始游戏…
-              </div>
-            )}
+                  {isHost ? (
+                    <button
+                      type="button"
+                      disabled={
+                        isTeamMode ? !rosterCheck.ok : room.slots.length < 2
+                      }
+                      onClick={onStartGame}
+                      className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 py-3.5 text-sm font-black text-white shadow-lg transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <Play className="h-4 w-4 fill-current" />
+                      {isTeamMode
+                        ? !rosterCheck.ok
+                          ? '请先凑足 4/6/8 人并每队 2 人'
+                          : '立即发车！开启双人秘境协战'
+                        : room.slots.length < 2
+                        ? '至少需要 2 名玩家（可加 AI）'
+                        : '立即发车！开启秘境冒险'}
+                    </button>
+                  ) : (
+                    <div className="rounded-xl bg-stone-100 py-3 text-center text-xs font-semibold text-stone-600">
+                      等待房主配置规则并开始游戏…
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
 
           {/* 右侧玩法预设与全面自定义设定 */}
           <div className="space-y-5 rounded-2xl border border-amber-900/15 bg-white/95 p-5 shadow-sm lg:col-span-7">
-            <div className="flex items-center justify-between">
-              <h2 className="flex items-center gap-2 text-base font-bold text-stone-900">
-                <SlidersHorizontal className="h-5 w-5 text-amber-600" />
-                探险规则自定义台 {!isHost && <span className="text-xs font-normal text-stone-400">(仅房主可调)</span>}
-              </h2>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h2 className="flex items-center gap-2 text-base font-bold text-stone-900">
+                  <SlidersHorizontal className="h-5 w-5 text-amber-600" />
+                  探险规则自定义台 {!isHost && <span className="text-xs font-normal text-stone-400">(仅房主可调)</span>}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => openGuide('all')}
+                  title="查看双人/混战玩法与全部规则选项说明"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-bold text-amber-800 transition hover:border-amber-400 hover:bg-amber-100"
+                >
+                  <HelpCircle className="h-3.5 w-3.5 text-amber-600" />
+                  <span>选项说明</span>
+                </button>
+              </div>
+            </div>
+
+            {/* 玩法模式选择（个人混战 / 双人组队 2v2） */}
+            <div className="rounded-2xl border border-amber-900/15 bg-amber-50/55 p-3">
+              <div className="mb-2 flex items-center justify-between text-xs font-bold text-stone-700">
+                <span>玩法模式</span>
+                <span className="text-[11px] font-medium text-stone-500">
+                  {TEAM_MODE_LABELS[room.config.teamMode].desc}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {(['ffa', 'team_2v2'] as const).map((mode) => {
+                  const active = room.config.teamMode === mode;
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      disabled={!isHost}
+                      onClick={() => onUpdateConfig({ teamMode: mode })}
+                      className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-extrabold transition ${
+                        active
+                          ? mode === 'team_2v2'
+                            ? 'border-indigo-500 bg-indigo-600 text-white shadow-xs'
+                            : 'border-amber-600 bg-amber-600 text-white shadow-xs'
+                          : 'border-stone-200 bg-white text-stone-700 hover:border-amber-400'
+                      } ${isHost ? 'cursor-pointer' : 'cursor-default opacity-80'}`}
+                    >
+                      <span>{mode === 'team_2v2' ? '🤝' : '⚔️'}</span>
+                      <span>{TEAM_MODE_LABELS[mode].name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {room.config.teamMode === 'team_2v2' && (
+                <div className="mt-2.5 text-xs">
+                  <label className="mb-1 block font-bold text-indigo-900">双人胜利条件</label>
+                  <CustomSelect
+                    title="双人胜利条件"
+                    disabled={!isHost}
+                    value={room.config.teamWinRule}
+                    options={TEAM_WIN_RULE_OPTIONS}
+                    onChange={(v) => onUpdateConfig({ teamWinRule: v })}
+                  />
+                </div>
+              )}
             </div>
 
             {/* 一键预设方案 */}
@@ -1035,6 +1216,13 @@ export function LobbyView({
       )}
       {showLeaderboard && (
         <LeaderboardModal myName={playerName} onClose={() => setShowLeaderboard(false)} />
+      )}
+      {guideOpen && (
+        <GameGuideModal
+          config={room?.config ?? null}
+          initialTab={guideTab}
+          onClose={() => setGuideOpen(false)}
+        />
       )}
     </div>
   );

@@ -9,6 +9,8 @@ import type {
   GameConfig,
   LeaderboardPeriod,
   LeaderboardSortBy,
+  LeaderboardTeamModeFilter,
+  TeamId,
 } from '@risk-chess/shared';
 import { RoomManager, sanitizeRoomForBroadcast } from './rooms/RoomManager.js';
 import {
@@ -113,13 +115,16 @@ app.post('/api/profile', (req, res) => {
 app.get('/api/leaderboard', (req, res) => {
   const periodRaw = String(req.query.period ?? 'all') as LeaderboardPeriod;
   const sortRaw = String(req.query.sortBy ?? 'score') as LeaderboardSortBy;
+  const teamModeRaw = String(req.query.teamMode ?? 'all') as LeaderboardTeamModeFilter;
   const includeAI = req.query.includeAI === 'true' || req.query.includeAI === '1';
   const validPeriods = new Set<LeaderboardPeriod>(['all', 'today', 'last7d', 'thisMonth']);
   const validSorts = new Set<LeaderboardSortBy>(['score', 'wins', 'winRate', 'avgScore', 'games']);
+  const validTeamModes = new Set<LeaderboardTeamModeFilter>(['all', 'ffa', 'team_2v2']);
 
   const records = profileStore.getLeaderboard({
     period: validPeriods.has(periodRaw) ? periodRaw : 'all',
     sortBy: validSorts.has(sortRaw) ? sortRaw : 'score',
+    teamMode: validTeamModes.has(teamModeRaw) ? teamModeRaw : 'all',
     includeAI,
     limit: 50,
   });
@@ -131,6 +136,21 @@ app.get('/api/profile/matches', (req, res) => {
   const name = String(req.query.name ?? '').trim();
   const matches = profileStore.getRecentMatchesByName(name, 10);
   res.json({ matches });
+});
+
+/** 查询单局完整详情（全员最终排名、起止时间与对局时长） */
+app.get('/api/matches/:matchId', (req, res) => {
+  const matchId = Number(req.params.matchId);
+  if (!Number.isInteger(matchId) || matchId <= 0) {
+    res.status(400).json({ error: '无效的对局 ID' });
+    return;
+  }
+  const match = profileStore.getMatchDetail(matchId);
+  if (!match) {
+    res.status(404).json({ error: '未找到该局详细战报' });
+    return;
+  }
+  res.json({ match });
 });
 
 io.on('connection', (socket) => {
@@ -261,6 +281,17 @@ io.on('connection', (socket) => {
       cb?.(roomManager.applyPreset(socket.id, payload?.presetId));
     }
   );
+
+  socket.on(
+    'room:set_team',
+    (payload: { targetSlotId?: string; teamId: TeamId }, cb?: (res: unknown) => void) => {
+      cb?.(roomManager.setSlotTeam(socket.id, payload));
+    }
+  );
+
+  socket.on('room:randomize_teams', (cb?: (res: unknown) => void) => {
+    cb?.(roomManager.randomizeTeams(socket.id));
+  });
 
   socket.on('room:start', (cb?: (res: unknown) => void) => {
     cb?.(roomManager.startGame(socket.id));

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   BOARD_HEIGHT,
   BOARD_WIDTH,
@@ -29,6 +29,7 @@ interface FlightEffectsLayerProps {
   is3D?: boolean;
   tiltDeg?: number;
   yawDeg?: number;
+  onComplete?: (seq: number) => void;
 }
 
 function easeInOutCubic(t: number): number {
@@ -78,14 +79,19 @@ export function FlightEffectsLayer({
   is3D = false,
   tiltDeg = 0,
   yawDeg = 0,
+  onComplete,
 }: FlightEffectsLayerProps) {
   const [progress, setProgress] = useState(0);
+  const onCompleteRef = useRef(onComplete);
+  onCompleteRef.current = onComplete;
+  const completedSeqRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (!flight) {
       setProgress(0);
       return;
     }
+    setProgress(0);
     let rafId = 0;
     const start = performance.now();
     const tick = (now: number) => {
@@ -93,13 +99,16 @@ export function FlightEffectsLayer({
       setProgress(raw);
       if (raw < 1) {
         rafId = requestAnimationFrame(tick);
+      } else if (completedSeqRef.current !== flight.seq) {
+        completedSeqRef.current = flight.seq;
+        onCompleteRef.current?.(flight.seq);
       }
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
   }, [flight]);
 
-  if (!flight || progress >= 1) return null;
+  if (!flight) return null;
 
   const fromNode = nodes[flight.fromIndex];
   const toNode = nodes[flight.toIndex];

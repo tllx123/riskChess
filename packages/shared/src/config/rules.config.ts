@@ -7,7 +7,11 @@ import type {
   PenaltyMode,
   ShopTimingMode,
   SlideDensity,
+  TeamId,
+  TeamMode,
+  TeamWinRule,
 } from '../types.js';
+import { TEAM_IDS, TEAM_META } from './theme.config.js';
 
 /** 游戏核心数值与动画常量（集中声明，避免魔法数字散落） */
 export const MAX_PLAYERS_PER_ROOM = 8;
@@ -104,9 +108,36 @@ export const PUSH_LUCK_FAIL_PENALTY_CASH = 100;
 /** 棋盘前方危机雷达扫描格数 */
 export const HAZARD_RADAR_LOOKAHEAD = 15;
 
+/** 空间错位卷轴与星辰移位防偷鸡平衡常量 */
+export const SWAP_SCROLL_MAX_DISTANCE = 12;
+export const SWAP_FINISH_SAFE_ZONE = 8;
+export const FATE_STAR_CHASE_STEPS = 8;
+
+/** 双人组队核心协同常量 */
+export const TEAM_ASSIST_MAX_DISTANCE = 6;
+export const TEAM_ASSIST_REWARD_CASH = 80;
+export const TEAM_ALLY_MEET_INSPIRE_CASH = 100;
+export const TEAM_ALLY_MEET_INSPIRE_STEPS = 1;
+export const TEAM_SHOP_TRANSFER_CASH = 150;
+export const TEAM_SHOP_MAX_TRANSFERS = 2;
+export const TEAM_PIONEER_CASH_GRANT = 180;
+export const TEAM_PIONEER_ROLL_MIN = 1;
+export const TEAM_PIONEER_ROLL_MAX = 3;
+export const TEAM_BOND_MAX = 100;
+export const TEAM_BOND_GAIN_ASSIST = 30;
+export const TEAM_BOND_GAIN_ALLY_MEET = 25;
+export const TEAM_BOND_GAIN_SHORTCUT = 15;
+export const TEAM_BOND_GAIN_FINISH_FIRST = 25;
+export const TEAM_BOND_GAIN_PIONEER = 15;
+export const TEAM_BOND_GAIN_SHOP_TRANSFER = 10;
+export const TEAM_BOND_GAIN_HAZARD_COUNTER = 10;
+export const TEAM_ULTIMATE_SUPPLY_CASH = 300;
+export const TEAM_ULTIMATE_PULL_BEHIND_STEPS = 2;
+
 /** 默认对局规则配置 */
 export const DEFAULT_GAME_CONFIG: GameConfig = {
   teamMode: 'ffa',
+  teamWinRule: 'both_finish',
   startingCash: 800,
   restartSubsidy: 350,
   inventoryLimit: 4,
@@ -225,6 +256,31 @@ export const GAME_CONFIG_PRESETS: GameConfigPreset[] = [
       enablePushLuck: true,
     },
   },
+  {
+    id: 'team_coop',
+    name: '双人秘境协战',
+    emoji: '🤝',
+    tagline: '2人成队联防借装 + 同格集结 + 羁绊合体技 + 双人冲线',
+    badgeColor: 'bg-indigo-100 text-indigo-800 border-indigo-300',
+    config: {
+      teamMode: 'team_2v2',
+      teamWinRule: 'both_finish',
+      startingCash: 800,
+      restartSubsidy: 350,
+      inventoryLimit: 4,
+      boardLength: 60,
+      shopTiming: 'pass_or_land',
+      penaltyMode: 'return_start',
+      hazardVisibility: 'open',
+      finishRule: 'overshoot_win',
+      slideDensity: 'medium',
+      enableShortcuts: true,
+      chainTrigger: false,
+      enableSabotageItems: true,
+      enableRiskBranches: true,
+      enablePushLuck: true,
+    },
+  },
 ];
 
 /** AI 探险性格元数据 */
@@ -308,6 +364,30 @@ export const FINISH_RULE_LABELS: Record<FinishRule, { name: string; desc: string
   },
 };
 
+export const TEAM_MODE_LABELS: Record<TeamMode, { name: string; desc: string }> = {
+  ffa: {
+    name: '个人混战',
+    desc: '2~8 人各自为战，率先冲过终点线即刻夺冠',
+  },
+  team_2v2: {
+    name: '双人组队 (2v2)',
+    desc: '4/6/8 人分成 2/3/4 队，队友免疫互坑、6格内可借装援护并共享羁绊合体技',
+  },
+};
+
+export const TEAM_WIN_RULE_LABELS: Record<TeamWinRule, { name: string; desc: string }> = {
+  both_finish: {
+    name: '双人全员冲线（先到先驱援护）',
+    desc: '推荐：第1人冲线后转为先驱援护队友（助推骰/空投/传装），同队2人全部登顶获胜',
+  },
+  first_finish: {
+    name: '任意一人登顶即全队获胜',
+    desc: '快节奏保镖流：1 人护航喂装备与撒陷阱，另 1 人冲线即刻宣布全队获胜',
+  },
+};
+
+const VALID_TEAM_MODES = new Set<TeamMode>(['ffa', 'team_2v2']);
+const VALID_TEAM_WIN_RULES = new Set<TeamWinRule>(['both_finish', 'first_finish']);
 const VALID_BOARD_LENGTHS = new Set<number>([40, 60, 80]);
 const VALID_SHOP_TIMINGS = new Set<ShopTimingMode>(['pass_or_land', 'land_only', 'anywhere']);
 const VALID_PENALTY_MODES = new Set<PenaltyMode>(['return_start', 'checkpoint', 'tiered']);
@@ -337,7 +417,12 @@ export function sanitizeGameConfig(
   const timeoutRaw = Number(src.turnTimeoutSeconds ?? base.turnTimeoutSeconds);
 
   return {
-    teamMode: 'ffa',
+    teamMode: VALID_TEAM_MODES.has(src.teamMode as TeamMode)
+      ? (src.teamMode as TeamMode)
+      : base.teamMode,
+    teamWinRule: VALID_TEAM_WIN_RULES.has(src.teamWinRule as TeamWinRule)
+      ? (src.teamWinRule as TeamWinRule)
+      : base.teamWinRule,
     startingCash: Math.round(clampNum(src.startingCash ?? base.startingCash, base.startingCash, 400, 5000) / 50) * 50,
     restartSubsidy: Math.round(clampNum(src.restartSubsidy ?? base.restartSubsidy, base.restartSubsidy, 0, 1500) / 50) * 50,
     inventoryLimit: Math.round(clampNum(src.inventoryLimit ?? base.inventoryLimit, base.inventoryLimit, 3, 8)),
@@ -401,6 +486,104 @@ export function getRankRewardList(playerCount: number): Array<{ rank: number; sc
   const clamped = Math.max(2, Math.min(8, Math.round(playerCount)));
   const arr = RANK_SCORE_BY_PLAYERS[clamped] ?? RANK_SCORE_BY_PLAYERS[8];
   return arr.map((score, idx) => ({ rank: idx + 1, score }));
+}
+
+/** 固定双人组队模式按活跃队伍数 (2/3/4 队) 结算的团队名次积分表（同队每人同分） */
+export const TEAM_RANK_SCORE_BY_TEAMS: Record<number, number[]> = {
+  2: [4],
+  3: [6, 2],
+  4: [8, 4, 1],
+};
+
+/** 计算双人组队模式下某队伍名次对应的个人积分（同队共享） */
+export function getTeamRankRewardScore(teamRank: number, teamCount = 2): number {
+  if (teamRank < 1) return 0;
+  const clamped = Math.max(2, Math.min(4, Math.round(teamCount)));
+  const arr = TEAM_RANK_SCORE_BY_TEAMS[clamped] ?? TEAM_RANK_SCORE_BY_TEAMS[2];
+  return arr[teamRank - 1] ?? 0;
+}
+
+/** 列出当前队伍数可获积分名次清单 */
+export function getTeamRankRewardList(teamCount: number): Array<{ rank: number; score: number }> {
+  const clamped = Math.max(2, Math.min(4, Math.round(teamCount)));
+  const arr = TEAM_RANK_SCORE_BY_TEAMS[clamped] ?? TEAM_RANK_SCORE_BY_TEAMS[2];
+  return arr.map((score, idx) => ({ rank: idx + 1, score }));
+}
+
+/** 根据总人数返回双人组队所需队伍数量（4人->2队，6人->3队，8人->4队） */
+export function getRequiredTeamCount(playerCount: number): number {
+  if (playerCount <= 4) return 2;
+  if (playerCount <= 6) return 3;
+  return 4;
+}
+
+/** 获取双人组队活跃队伍 ID 列表 */
+export function getActiveTeamIds(playerCount: number): TeamId[] {
+  return TEAM_IDS.slice(0, getRequiredTeamCount(playerCount));
+}
+
+/** 校验双人组队分队是否有效：总人数必须为 4 / 6 / 8 且每队恰好 2 人 */
+export function validateTeam2v2Roster(
+  slots: Array<{ teamId?: TeamId }>
+): { ok: true; teamCount: number } | { ok: false; reason: string } {
+  const n = slots.length;
+  if (n < 4 || n > 8 || n % 2 !== 0) {
+    return {
+      ok: false,
+      reason: `双人组队需要 4 / 6 / 8 名玩家（当前 ${n} 人，请添加或移除玩家凑成偶数并至少 4 人）`,
+    };
+  }
+  const requiredTeams = getRequiredTeamCount(n);
+  const validTeamSet = new Set<TeamId>(TEAM_IDS);
+  const counts = new Map<TeamId, number>();
+
+  for (const s of slots) {
+    if (!s.teamId || !validTeamSet.has(s.teamId)) {
+      return {
+        ok: false,
+        reason: '存在未分配队伍的玩家，请先完成分队或点击「随机分队」',
+      };
+    }
+    counts.set(s.teamId, (counts.get(s.teamId) ?? 0) + 1);
+  }
+
+  if (counts.size !== requiredTeams) {
+    return {
+      ok: false,
+      reason: `当前 ${n} 人需组成 ${requiredTeams} 支队伍（目前有 ${counts.size} 支），请调整分队或点击「随机分队」`,
+    };
+  }
+
+  for (const [tid, count] of counts.entries()) {
+    if (count !== 2) {
+      const label = TEAM_META[tid]?.shortName ?? `${tid}队`;
+      return {
+        ok: false,
+        reason: `每支队伍需恰好 2 名玩家（当前${label}有 ${count} 人），请调整分队或点击「随机分队」`,
+      };
+    }
+  }
+
+  return { ok: true, teamCount: requiredTeams };
+}
+
+/** 为槽位均衡分配队伍（支持顺序或随机洗牌） */
+export function autoAssignBalancedTeams<T extends { teamId?: TeamId }>(
+  slots: T[],
+  shuffle = false
+): void {
+  const teamCount = Math.max(2, Math.min(4, Math.ceil(Math.max(4, slots.length) / 2)));
+  const activeTeams = TEAM_IDS.slice(0, teamCount);
+  const indices = slots.map((_, idx) => idx);
+  if (shuffle) {
+    for (let i = indices.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [indices[i], indices[j]] = [indices[j], indices[i]];
+    }
+  }
+  indices.forEach((slotIdx, order) => {
+    slots[slotIdx].teamId = activeTeams[Math.floor(order / 2) % activeTeams.length];
+  });
 }
 
 export const LEADERBOARD_PERIOD_OPTIONS: Array<{

@@ -4,7 +4,12 @@ import {
   RISK_BRANCH_FORBID_BRIBE,
   SHOP_ITEM_MAP,
   SHOP_REFRESH_COST,
+  SWAP_FINISH_SAFE_ZONE,
+  SWAP_SCROLL_MAX_DISTANCE,
   TACTIC_SLOT_LIMIT,
+  TEAM_ASSIST_MAX_DISTANCE,
+  TEAM_BOND_MAX,
+  TEAM_ULTIMATE_PULL_BEHIND_STEPS,
   computeBribeRequirement,
   type GameActionPayload,
   type GameState,
@@ -126,6 +131,71 @@ export class AIController {
       };
     }
 
+    // 4.5 双人组队同格集结抉择：队友缺装备时赠送防具，否则合力鼓舞
+    if (state.phase === 'ALLY_MEET_DECISION' && state.pendingAction?.type === 'ALLY_MEET_DECISION') {
+      const pending = state.pendingAction;
+      const pid = pending.playerId;
+      const player = state.players.find((p) => p.id === pid);
+      const teammate = state.players.find((p) => p.id === pending.teammateId);
+      if (player && teammate && teammate.inventory.length < state.config.inventoryLimit) {
+        const allyCovered = this.getCoveredTags(teammate);
+        const gift = player.inventory.find((it) => {
+          const def = SHOP_ITEM_MAP[it.itemId];
+          return def?.category === 'defense' && def.countersTags?.some((t) => !allyCovered.has(t));
+        });
+        if (gift && player.inventory.length >= 2) {
+          return {
+            playerId: pid,
+            action: { type: 'RESOLVE_ALLY_MEET', choice: 'give_item', instanceId: gift.instanceId },
+          };
+        }
+      }
+      return {
+        playerId: pid,
+        action: { type: 'RESOLVE_ALLY_MEET', choice: 'inspire' },
+      };
+    }
+
+    // 4.8 先驱守望援护：先送多余防具 -> 队友缺金则空投 -> 否则直接助推骰
+    if (state.phase === 'PIONEER_ASSIST' && state.pendingAction?.type === 'PIONEER_ASSIST') {
+      const pending = state.pendingAction;
+      const pid = pending.playerId;
+      const player = state.players.find((p) => p.id === pid);
+      const teammate = state.players.find((p) => p.id === pending.teammateId);
+      if (player && teammate && !teammate.finishedAtFinish) {
+        if (player.inventory.length > 0 && teammate.inventory.length < state.config.inventoryLimit) {
+          return {
+            playerId: pid,
+            action: {
+              type: 'RESOLVE_PIONEER_ASSIST',
+              choice: 'transfer_item',
+              instanceId: player.inventory[0].instanceId,
+            },
+          };
+        }
+        if (player.tacticCards.length > 0 && teammate.tacticCards.length < TACTIC_SLOT_LIMIT) {
+          return {
+            playerId: pid,
+            action: {
+              type: 'RESOLVE_PIONEER_ASSIST',
+              choice: 'transfer_item',
+              instanceId: player.tacticCards[0].instanceId,
+            },
+          };
+        }
+        if (teammate.cash < 200) {
+          return {
+            playerId: pid,
+            action: { type: 'RESOLVE_PIONEER_ASSIST', choice: 'grant_cash' },
+          };
+        }
+      }
+      return {
+        playerId: pid,
+        action: { type: 'RESOLVE_PIONEER_ASSIST', choice: 'boost_roll' },
+      };
+    }
+
     // 5. 贪心连掷决策
     if (state.phase === 'PUSH_LUCK_DECISION' && state.pendingAction?.type === 'PUSH_LUCK_DECISION') {
       const pid = state.pendingAction.playerId;
@@ -173,6 +243,33 @@ export class AIController {
               playerId: pid,
               action: { type: 'RESOLVE_HAZARD', useInstanceId: omni.instanceId, mode: 'item' },
             };
+          }
+        }
+
+        // 双人组队近距（<= 6 格）借用队友匹配防具援护
+        if (state.config.teamMode === 'team_2v2' && player.teamId) {
+          const teammate = state.players.find(
+            (p) => this.isTeammate(state, player, p) && !p.finishedAtFinish
+          );
+          if (teammate) {
+            const dist = Math.abs(
+              this.getRank(state, player.position) - this.getRank(state, teammate.position)
+            );
+            if (dist <= TEAM_ASSIST_MAX_DISTANCE) {
+              const allyMatch =
+                teammate.inventory.find((it) => SHOP_ITEM_MAP[it.itemId]?.countersTags?.includes(hz.tag)) ??
+                teammate.inventory.find((it) => SHOP_ITEM_MAP[it.itemId]?.countersAnyHazard === true);
+              if (allyMatch) {
+                return {
+                  playerId: pid,
+                  action: {
+                    type: 'RESOLVE_HAZARD',
+                    useInstanceId: allyMatch.instanceId,
+                    mode: 'ally_assist',
+                  },
+                };
+              }
+            }
           }
         }
 
@@ -231,11 +328,30 @@ export class AIController {
       };
     }
 
-    // 8. 回合行动：主动战术卡 -> 评估稳步骰 vs 狂飙骰
+    // 8. 回合行动：合体技 -> 主动战术卡 -> 评估稳步骰 vs 狂飙骰
     if (state.phase === 'TURN_ACTION') {
       const current = state.players[state.currentPlayerIndex];
       if (!current) return null;
       if (targetPlayerId && current.id !== targetPlayerId) return null;
+
+      if (state.config.teamMode === 'team_2v2' && current.teamId && !current.finishedAtFinish) {
+        const bond = state.teamBonds?.[current.teamId];
+        if (bond && bond.energy >= TEAM_BOND_MAX) {
+          const teammate = state.players.find((p) => this.isTeammate(state, current, p));
+          if (teammate && !teammate.finishedAtFinish) {
+            const diff = Math.abs(
+              this.getRank(state, current.position) - this.getRank(state, teammate.position)
+            );
+            if (diff > Math.max(8, TEAM_ULTIMATE_PULL_BEHIND_STEPS)) {
+              return { playerId: current.id, action: { type: 'TEAM_ULTIMATE', kind: 'wind_pull' } };
+            }
+          }
+          if (bond.shieldCount === 0) {
+            return { playerId: current.id, action: { type: 'TEAM_ULTIMATE', kind: 'team_shield' } };
+          }
+          return { playerId: current.id, action: { type: 'TEAM_ULTIMATE', kind: 'supply_drop' } };
+        }
+      }
 
       if (!current.usedActiveThisTurn) {
         const activeAction = this.pickActiveItemAction(state, current);
@@ -249,6 +365,13 @@ export class AIController {
     }
 
     return null;
+  }
+
+  private static isTeammate(state: GameState, a: PlayerState, b: PlayerState): boolean {
+    return (
+      state.config.teamMode === 'team_2v2' &&
+      Boolean(a.teamId && b.teamId && a.id !== b.id && a.teamId === b.teamId)
+    );
   }
 
   private static getRank(state: GameState, pos: number): number {
@@ -400,9 +523,16 @@ export class AIController {
   ): GameActionPayload | null {
     const finishIndex = state.finishIndex;
     const myRank = this.getRank(state, player.position);
-    const leader = [...state.players]
-      .filter((p) => p.id !== player.id)
-      .sort((a, b) => this.getRank(state, b.position) - this.getRank(state, a.position))[0];
+    const enemies = state.players.filter(
+      (p) =>
+        p.id !== player.id &&
+        !p.finishedAtFinish &&
+        p.position !== finishIndex &&
+        !this.isTeammate(state, player, p)
+    );
+    const leader = [...enemies].sort(
+      (a, b) => this.getRank(state, b.position) - this.getRank(state, a.position)
+    )[0];
 
     const pool: OwnedItem[] = [...player.tacticCards, ...player.inventory];
 
@@ -444,8 +574,19 @@ export class AIController {
           return { type: 'USE_ITEM', instanceId: owned.instanceId };
         }
         case 'swap_scroll': {
-          if (leader && this.getRank(state, leader.position) - myRank >= 8) {
-            return { type: 'USE_ITEM', instanceId: owned.instanceId, targetPlayerId: leader.id };
+          const validTarget = [...enemies]
+            .filter((p) => {
+              const rank = this.getRank(state, p.position);
+              const dist = rank - myRank;
+              return (
+                finishIndex - rank > SWAP_FINISH_SAFE_ZONE &&
+                dist >= 5 &&
+                dist <= SWAP_SCROLL_MAX_DISTANCE
+              );
+            })
+            .sort((a, b) => this.getRank(state, b.position) - this.getRank(state, a.position))[0];
+          if (validTarget) {
+            return { type: 'USE_ITEM', instanceId: owned.instanceId, targetPlayerId: validTarget.id };
           }
           break;
         }
@@ -457,8 +598,8 @@ export class AIController {
           break;
         }
         case 'thief_fox': {
-          const victim = state.players.find(
-            (p) => p.id !== player.id && (p.inventory.length > 0 || p.tacticCards.length > 0)
+          const victim = enemies.find(
+            (p) => p.inventory.length > 0 || p.tacticCards.length > 0
           );
           if (victim) {
             return { type: 'USE_ITEM', instanceId: owned.instanceId, targetPlayerId: victim.id };

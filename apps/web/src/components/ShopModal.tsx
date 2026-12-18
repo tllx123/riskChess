@@ -8,6 +8,9 @@ import {
   SHOP_ITEM_MAP,
   SHOP_REFRESH_COST,
   TACTIC_SLOT_LIMIT,
+  TEAM_META,
+  TEAM_SHOP_MAX_TRANSFERS,
+  TEAM_SHOP_TRANSFER_CASH,
   type GameState,
   type HazardTag,
   type ItemCategory,
@@ -19,11 +22,13 @@ import {
   Backpack,
   CheckCircle2,
   Coins,
+  Gift,
   Map as MapIcon,
   Radar,
   RefreshCw,
   ShoppingBag,
   Trash2,
+  Users,
   Zap,
 } from 'lucide-react';
 import { getDefenseCornerIcon, ItemDefenseBadges } from './ItemDefenseBadges';
@@ -35,6 +40,7 @@ interface ShopModalProps {
   onBuy: (itemId: string, offerId?: string) => void;
   onSell: (instanceId: string) => void;
   onRefresh: () => void;
+  onTeamTransferCash?: () => void;
   onMinimize?: () => void;
   onDone: () => void;
 }
@@ -46,11 +52,23 @@ export function ShopModal({
   onBuy,
   onSell,
   onRefresh,
+  onTeamTransferCash,
   onMinimize,
   onDone,
 }: ShopModalProps) {
   const [activeCat, setActiveCat] = useState<'all' | ItemCategory>('all');
   const [mobileTab, setMobileTab] = useState<'shop' | 'bag'>('shop');
+  const [radarTarget, setRadarTarget] = useState<'self' | 'ally'>('self');
+
+  const isTeamMode = game.config.teamMode === 'team_2v2';
+  const teammate =
+    isTeamMode && me.teamId
+      ? game.players.find((p) => p.id !== me.id && p.teamId === me.teamId) ?? null
+      : null;
+  const teamMeta = isTeamMode && me.teamId ? TEAM_META[me.teamId] : null;
+  const radarPlayer = radarTarget === 'ally' && teammate ? teammate : me;
+  const transfersUsed = me.shopTransferCount ?? 0;
+  const transfersLeft = Math.max(0, TEAM_SHOP_MAX_TRANSFERS - transfersUsed);
 
   // 支持桌面端按 ESC 暂时收起商店查看棋盘
   useEffect(() => {
@@ -83,7 +101,7 @@ export function ShopModal({
     const tagCounts: Partial<Record<HazardTag, number>> = {};
     let slideCount = 0;
     const visited = new Set<number>();
-    const queue: Array<{ idx: number; dist: number }> = [{ idx: me.position, dist: 0 }];
+    const queue: Array<{ idx: number; dist: number }> = [{ idx: radarPlayer.position, dist: 0 }];
 
     while (queue.length > 0) {
       const { idx, dist } = queue.shift()!;
@@ -117,16 +135,16 @@ export function ShopModal({
       }
     }
     return { tagCounts, slideCount };
-  }, [game.branches, game.config.hazardVisibility, game.nodes, me.position]);
+  }, [game.branches, game.config.hazardVisibility, game.nodes, radarPlayer.position]);
 
-  // 玩家已持有的克制标签集合
+  // 当前雷达对象的克制标签集合
   const coveredTags = useMemo(() => {
     const set = new Set<HazardTag>();
-    for (const own of me.inventory) {
+    for (const own of radarPlayer.inventory) {
       SHOP_ITEM_MAP[own.itemId]?.countersTags?.forEach((t) => set.add(t));
     }
     return set;
-  }, [me.inventory]);
+  }, [radarPlayer.inventory]);
 
   // 过滤当前动态货架并把雷达推荐与特卖优先排在前面
   const displayedOffers = useMemo(() => {
@@ -178,35 +196,42 @@ export function ShopModal({
     return (
       <div
         key={owned.instanceId}
-        className="flex items-center justify-between gap-2 rounded-xl border border-stone-200 bg-stone-50 p-2.5"
+        className="rounded-xl border border-stone-200 bg-stone-50/90 p-2.5"
       >
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-xs font-bold text-stone-900">
-            <span>{def.emoji}</span>
-            <span className="truncate">{def.name}</span>
-            {isFullRefund && (
-              <span className="shrink-0 rounded bg-emerald-100 px-1.5 py-0.2 text-[10px] font-bold text-emerald-700">
-                刚买·原价退
-              </span>
-            )}
+        {/* 第一行：标题与耐久 */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs font-bold text-stone-900">
+            <span className="shrink-0">{def.emoji}</span>
+            <span className="truncate" title={def.name}>
+              {def.name}
+            </span>
           </div>
-          <ItemDefenseBadges item={def} variant="compact" className="mt-1" />
-          <div className="mt-0.5 text-[11px] text-stone-500">
-            耐久 {owned.durability}/{owned.maxDurability} · {def.shortDesc}
-          </div>
+          <span className="shrink-0 whitespace-nowrap rounded-md border border-stone-200/80 bg-white px-1.5 py-0.5 text-[10.5px] font-bold text-stone-600">
+            耐久 {owned.durability}/{owned.maxDurability}
+          </span>
         </div>
-        <button
-          type="button"
-          onClick={() => onSell(owned.instanceId)}
-          className={`inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-[11px] font-bold ${
-            isFullRefund
-              ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-              : 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
-          }`}
-        >
-          <Trash2 className="h-3 w-3" />
-          {isFullRefund ? `原价退 +${refund}金` : `折价 +${refund}金`}
-        </button>
+
+        {/* 第二行：防御徽章全宽舒展排布 */}
+        <ItemDefenseBadges item={def} variant="compact" className="mt-1.5" />
+
+        {/* 第三行：简述与原价/折价退款按钮 */}
+        <div className="mt-2 flex items-center justify-between gap-2 border-t border-stone-200/70 pt-2">
+          <span className="min-w-0 flex-1 truncate text-[11px] text-stone-500" title={def.shortDesc}>
+            {def.shortDesc}
+          </span>
+          <button
+            type="button"
+            onClick={() => onSell(owned.instanceId)}
+            className={`inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-bold ${
+              isFullRefund
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+                : 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
+            }`}
+          >
+            <Trash2 className="h-3 w-3" />
+            {isFullRefund ? `原价退 +${refund}金` : `折价 +${refund}金`}
+          </button>
+        </div>
       </div>
     );
   };
@@ -264,11 +289,41 @@ export function ShopModal({
           {reasonText}
         </div>
 
-        {/* 前方危机雷达条 */}
+        {/* 前方危机雷达条 + 组队协同切换/转账 */}
         <div className="no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-amber-900/10 bg-amber-50/90 px-3.5 py-2 text-xs sm:px-5 lg:flex-wrap lg:gap-2">
+          {teammate && (
+            <div className="inline-flex shrink-0 items-center rounded-lg border border-indigo-200 bg-white p-0.5 text-[11px] font-bold">
+              <button
+                type="button"
+                onClick={() => setRadarTarget('self')}
+                className={`cursor-pointer rounded-md px-2 py-0.5 transition ${
+                  radarTarget === 'self'
+                    ? 'bg-amber-600 text-white'
+                    : 'text-stone-600 hover:text-amber-800'
+                }`}
+              >
+                看自己
+              </button>
+              <button
+                type="button"
+                onClick={() => setRadarTarget('ally')}
+                className={`cursor-pointer rounded-md px-2 py-0.5 transition ${
+                  radarTarget === 'ally'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-stone-600 hover:text-indigo-800'
+                }`}
+              >
+                <Users className="mr-0.5 inline h-3 w-3" />
+                看队友({teammate.name})
+              </button>
+            </div>
+          )}
+
           <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-bold text-amber-900">
             <Radar className="h-3.5 w-3.5 text-amber-600 sm:h-4 sm:w-4" />
-            前方{HAZARD_RADAR_LOOKAHEAD}步:
+            {radarTarget === 'ally' && teammate
+              ? `${teammate.name} 前方${HAZARD_RADAR_LOOKAHEAD}步:`
+              : `前方${HAZARD_RADAR_LOOKAHEAD}步:`}
           </span>
           {Object.entries(radar.tagCounts).length === 0 && radar.slideCount === 0 ? (
             <span className="shrink-0 whitespace-nowrap text-stone-500">
@@ -306,6 +361,25 @@ export function ShopModal({
                 </span>
               )}
             </>
+          )}
+
+          {teammate && onTeamTransferCash && (
+            <button
+              type="button"
+              disabled={transfersLeft <= 0 || me.cash < TEAM_SHOP_TRANSFER_CASH}
+              onClick={onTeamTransferCash}
+              title={`队友 ${teammate.name} 当前 ${teammate.cash} 金（每次逛店限 ${TEAM_SHOP_MAX_TRANSFERS} 次）`}
+              className={`ml-auto inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-extrabold transition ${
+                transfersLeft > 0 && me.cash >= TEAM_SHOP_TRANSFER_CASH
+                  ? 'border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+                  : 'cursor-not-allowed border-stone-200 bg-stone-100 text-stone-400'
+              }`}
+            >
+              <Gift className="h-3.5 w-3.5" />
+              <span>
+                {teamMeta?.emoji ?? '🤝'} 赠{teammate.name} {TEAM_SHOP_TRANSFER_CASH}金 (剩{transfersLeft}次 · 友{teammate.cash}金)
+              </span>
+            </button>
           )}
         </div>
 
@@ -530,9 +604,9 @@ export function ShopModal({
               mobileTab === 'bag' ? 'flex' : 'hidden'
             } min-h-0 flex-col rounded-xl border border-amber-900/15 bg-white p-3.5 lg:col-span-4 lg:flex`}
           >
-            <div className="mb-2 flex items-center justify-between border-b border-stone-100 pb-2">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-1 border-b border-stone-100 pb-2">
               <span className="text-sm font-bold text-stone-800">我的装备与战术卡</span>
-              <span className="text-[11px] text-stone-500">
+              <span className="whitespace-nowrap text-[11px] text-stone-500">
                 新购原价退 · 旧装返 {Math.round(game.config.sellRefundRate * 100)}%
               </span>
             </div>

@@ -3,10 +3,13 @@ import {
   HAZARD_TAG_META,
   ITEM_CATEGORY_META,
   SHOP_ITEMS,
+  TEAM_META,
   type BroadcastEvent,
   type GameState,
+  type PlayerState,
+  type TeamId,
 } from '@risk-chess/shared';
-import { BookOpen, Trophy, X, RotateCcw } from 'lucide-react';
+import { BookOpen, LogOut, Trophy, X, RotateCcw } from 'lucide-react';
 import { PlayerAvatar } from './PlayerAvatar';
 import {
   getCounterItemsForTag,
@@ -162,12 +165,18 @@ export function VictoryModal({
   game,
   isHost,
   onRestart,
+  onLeave,
 }: {
   game: GameState;
   isHost: boolean;
   onRestart: () => void;
+  onLeave?: () => void;
 }) {
   if (game.phase !== 'GAME_OVER') return null;
+
+  const isTeamMode = game.config.teamMode === 'team_2v2';
+  const winnerTeamMeta =
+    isTeamMode && game.winnerTeamId ? TEAM_META[game.winnerTeamId] : null;
 
   const ranked = [...game.players].sort((a, b) => {
     if (a.id === game.winnerId) return -1;
@@ -180,109 +189,274 @@ export function VictoryModal({
 
   const winner = ranked[0];
 
+  const getRankBadgeClass = (idx: number) => {
+    if (idx === 0) return 'bg-amber-400 text-amber-950 shadow-2xs';
+    if (idx === 1) return 'bg-stone-300 text-stone-800';
+    if (idx === 2) return 'bg-orange-200 text-orange-900';
+    return 'bg-stone-100 text-stone-600';
+  };
+
+  const teamGroups = isTeamMode
+    ? (() => {
+        const map = new Map<TeamId, PlayerState[]>();
+        for (const p of game.players) {
+          const tid = (p.teamId ?? 'red') as TeamId;
+          const list = map.get(tid) ?? [];
+          list.push(p);
+          map.set(tid, list);
+        }
+        return [...map.entries()]
+          .map(([teamId, members]) => {
+            const rank = game.scoreRewards?.[members[0].id]?.rank ?? 99;
+            const sharedScore = game.scoreRewards?.[members[0].id]?.scoreEarned ?? 0;
+            const totalProg = members.reduce(
+              (sum, m) => sum + Math.round(game.nodes[m.position]?.progressRank ?? m.position),
+              0
+            );
+            return { teamId, members, rank, sharedScore, totalProg };
+          })
+          .sort((a, b) => {
+            if (game.winnerTeamId) {
+              if (a.teamId === game.winnerTeamId) return -1;
+              if (b.teamId === game.winnerTeamId) return 1;
+            }
+            if (a.rank !== b.rank) return a.rank - b.rank;
+            return b.totalProg - a.totalProg;
+          });
+      })()
+    : [];
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/70 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-2xl overflow-hidden rounded-2xl border-2 border-amber-400 bg-[#FCF8EE] shadow-2xl">
-        <div className="bg-gradient-to-r from-amber-600 via-amber-500 to-yellow-500 px-6 py-5 text-center text-white">
-          <Trophy className="mx-auto h-10 w-10 drop-shadow" />
-          <h2 className="mt-2 flex items-center justify-center gap-2 text-2xl font-black">
-            {winner && (
-              <PlayerAvatar
-                avatarEmoji={winner.avatar}
-                avatarImage={winner.avatarImage}
-                alt={winner.name}
-                className="h-9 w-9 border-2 border-white bg-white/20"
-                emojiClassName="text-xl"
-              />
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/70 p-2.5 backdrop-blur-xs sm:p-4">
+      <div className="flex max-h-[90dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border-2 border-amber-400 bg-[#FCF8EE] shadow-2xl">
+        {/* 顶部固定冠军横幅 */}
+        <div className="shrink-0 bg-gradient-to-r from-amber-600 via-amber-500 to-yellow-500 px-4 py-3.5 text-center text-white sm:px-6 sm:py-5">
+          <Trophy className="mx-auto h-8 w-8 drop-shadow sm:h-10 sm:w-10" />
+          <h2 className="mt-1.5 flex flex-wrap items-center justify-center gap-1.5 text-lg leading-snug font-black sm:mt-2 sm:gap-2 sm:text-2xl">
+            {winnerTeamMeta ? (
+              <span>
+                {winnerTeamMeta.emoji} {winnerTeamMeta.name} 登顶冠军！
+              </span>
+            ) : (
+              <>
+                {winner && (
+                  <PlayerAvatar
+                    avatarEmoji={winner.avatar}
+                    avatarImage={winner.avatarImage}
+                    alt={winner.name}
+                    className="h-8 w-8 shrink-0 border-2 border-white bg-white/20 sm:h-9 sm:w-9"
+                    emojiClassName="text-lg sm:text-xl"
+                  />
+                )}
+                <span className="max-w-full break-words">{winner?.name} 登顶秘境冠军！</span>
+              </>
             )}
-            <span>{winner?.name} 登顶秘境冠军！</span>
           </h2>
-          <p className="mt-1 text-xs font-medium text-amber-50">{game.winReason}</p>
+          {game.winReason && (
+            <p className="mt-1 text-[11px] font-medium text-amber-50 sm:text-xs">{game.winReason}</p>
+          )}
+          <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5 text-[10.5px] font-bold">
+            <span className="whitespace-nowrap rounded-full bg-white/20 px-2 py-0.5 text-amber-50">
+              共 {game.round} 轮
+            </span>
+            <span className="whitespace-nowrap rounded-full bg-white/20 px-2 py-0.5 text-amber-50">
+              {isTeamMode ? '🤝 双人组队 2v2' : `⚔️ ${game.players.length}人混战`}
+            </span>
+            <span className="whitespace-nowrap rounded-full bg-white/20 px-2 py-0.5 text-amber-50">
+              {game.finishIndex} 格赛道
+            </span>
+          </div>
         </div>
 
-        <div className="space-y-3 p-5">
-          <div className="space-y-2">
-            {ranked.map((p, idx) => {
-              const reward = game.scoreRewards?.[p.id];
-              return (
-                <div
-                  key={p.id}
-                  className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3 ${
-                    idx === 0
-                      ? 'border-amber-400 bg-amber-50/90'
-                      : 'border-stone-200 bg-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <span className="w-6 text-center text-sm font-black text-amber-700">
-                      #{idx + 1}
-                    </span>
-                    <span
-                      className="flex h-10 w-10 items-center justify-center rounded-full border-2 border-white p-0.5 shadow"
-                      style={{ backgroundColor: p.color }}
-                    >
-                      <PlayerAvatar
-                        avatarEmoji={p.avatar}
-                        avatarImage={p.avatarImage}
-                        alt={p.name}
-                        className="h-full w-full"
-                        emojiClassName="text-lg"
-                      />
-                    </span>
-                    <div>
-                      <div className="flex items-center gap-1.5 text-sm font-bold text-stone-900">
-                        <span>{p.name}</span>
-                        {reward && (
-                          <span
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
-                              reward.scoreEarned > 0
-                                ? 'bg-amber-200 text-amber-950'
-                                : 'bg-stone-100 text-stone-500'
-                            }`}
-                          >
-                            +{reward.scoreEarned} 积分
-                          </span>
-                        )}
+        {/* 中间独立滚动列表区 */}
+        <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-5">
+          {isTeamMode && teamGroups.length > 0 ? (
+            <div className="space-y-2.5 sm:space-y-3">
+              {teamGroups.map((tg, idx) => {
+                const meta = TEAM_META[tg.teamId];
+                const isChamp = game.winnerTeamId ? tg.teamId === game.winnerTeamId : idx === 0;
+                return (
+                  <div
+                    key={tg.teamId}
+                    className={`rounded-2xl border-2 p-2.5 sm:p-3.5 ${
+                      isChamp
+                        ? 'border-amber-400 bg-amber-50/90 shadow-xs'
+                        : 'border-stone-200 bg-white'
+                    }`}
+                  >
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <span
+                          className={`whitespace-nowrap rounded-lg px-2 py-0.5 text-[11px] font-black sm:text-xs ${getRankBadgeClass(idx)}`}
+                        >
+                          第 {idx + 1} 名
+                        </span>
+                        <span
+                          className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-extrabold sm:px-2.5 sm:text-xs ${meta.badgeClass}`}
+                        >
+                          {meta.emoji} {meta.name}
+                        </span>
                       </div>
-                      <div className="text-[11px] text-stone-500">
-                        终点进度 {Math.round(game.nodes[p.position]?.progressRank ?? p.position)}/
-                        {game.finishIndex} · 余钱 {p.cash} 金
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold">
+                        <span className="whitespace-nowrap rounded-full bg-stone-100 px-2 py-0.5 text-stone-600">
+                          总进度 {tg.totalProg}格
+                        </span>
+                        <span
+                          className={`whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-black ${
+                            tg.sharedScore > 0
+                              ? 'bg-amber-200 text-amber-950'
+                              : 'bg-stone-100 text-stone-500'
+                          }`}
+                        >
+                          每人 +{tg.sharedScore} 分
+                        </span>
                       </div>
                     </div>
-                  </div>
 
-                  <div className="flex flex-wrap gap-2 text-[11px] text-stone-600">
-                    <span className="rounded bg-emerald-100 px-2 py-0.5 text-emerald-800">
-                      化解 {p.stats.hazardsCountered}
-                    </span>
-                    <span className="rounded bg-rose-100 px-2 py-0.5 text-rose-800">
-                      回原点 {p.stats.returnedToStartCount}
-                    </span>
-                    <span className="rounded bg-sky-100 px-2 py-0.5 text-sky-800">
-                      滑梯 {p.stats.slidesTaken}
-                    </span>
+                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 sm:gap-2">
+                      {tg.members.map((p) => (
+                        <div
+                          key={p.id}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-stone-200/80 bg-white/85 p-2 sm:p-2.5"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <span
+                              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border-2 border-white p-0.5 shadow"
+                              style={{ backgroundColor: p.color }}
+                            >
+                              <PlayerAvatar
+                                avatarEmoji={p.avatar}
+                                avatarImage={p.avatarImage}
+                                alt={p.name}
+                                className="h-full w-full"
+                                emojiClassName="text-base"
+                              />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-xs font-bold text-stone-900">
+                                {p.name} {p.finishedAtFinish ? '👑' : ''}
+                              </div>
+                              <div className="truncate text-[10.5px] text-stone-500">
+                                进度 {Math.round(game.nodes[p.position]?.progressRank ?? p.position)}/
+                                {game.finishIndex} · {p.cash}金
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1 text-[10px] font-bold">
+                            <span className="whitespace-nowrap rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-800">
+                              🛡️{p.stats.hazardsCountered}
+                            </span>
+                            <span className="whitespace-nowrap rounded bg-rose-50 px-1.5 py-0.5 text-rose-800">
+                              💥{p.stats.returnedToStartCount}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {ranked.map((p, idx) => {
+                const reward = game.scoreRewards?.[p.id];
+                const rankProg = Math.round(game.nodes[p.position]?.progressRank ?? p.position);
+                return (
+                  <div
+                    key={p.id}
+                    className={`flex flex-col gap-2 rounded-xl border p-2.5 sm:flex-row sm:items-center sm:justify-between sm:p-3 ${
+                      idx === 0
+                        ? 'border-amber-400 bg-amber-50/90 shadow-2xs'
+                        : 'border-stone-200 bg-white'
+                    }`}
+                  >
+                    <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
+                        <span
+                          className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-[11px] font-black sm:text-xs ${getRankBadgeClass(idx)}`}
+                        >
+                          #{idx + 1}
+                        </span>
+                        <span
+                          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-2 border-white p-0.5 shadow sm:h-10 sm:w-10"
+                          style={{ backgroundColor: p.color }}
+                        >
+                          <PlayerAvatar
+                            avatarEmoji={p.avatar}
+                            avatarImage={p.avatarImage}
+                            alt={p.name}
+                            className="h-full w-full"
+                            emojiClassName="text-base sm:text-lg"
+                          />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-xs font-bold text-stone-900 sm:text-sm">
+                            {p.name}
+                          </div>
+                          <div className="truncate text-[11px] text-stone-500">
+                            进度 {rankProg}/{game.finishIndex} · 💰 {p.cash} 金
+                          </div>
+                        </div>
+                      </div>
 
-          <div className="flex justify-end pt-2">
-            {isHost ? (
-              <button
-                type="button"
-                onClick={onRestart}
-                className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-amber-600 px-5 py-2.5 text-sm font-bold text-white shadow-md hover:bg-amber-500"
-              >
-                <RotateCcw className="h-4 w-4" />
-                返回大厅再来一局
-              </button>
-            ) : (
-              <span className="text-xs font-medium text-stone-500">
-                等待房主发起下一局探险…
-              </span>
-            )}
-          </div>
+                      {reward && (
+                        <span
+                          className={`shrink-0 whitespace-nowrap rounded-full px-2 py-0.5 text-[10.5px] font-extrabold ${
+                            reward.scoreEarned > 0
+                              ? 'bg-amber-200 text-amber-950'
+                              : 'bg-stone-100 text-stone-500'
+                          }`}
+                        >
+                          +{reward.scoreEarned} 积分
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 border-t border-stone-100/90 pt-2 text-[10.5px] font-semibold text-stone-600 sm:shrink-0 sm:border-t-0 sm:pt-0 sm:text-[11px]">
+                      <span className="whitespace-nowrap rounded bg-emerald-100 px-2 py-0.5 text-emerald-800">
+                        🛡️ 化解 {p.stats.hazardsCountered}
+                      </span>
+                      <span className="whitespace-nowrap rounded bg-rose-100 px-2 py-0.5 text-rose-800">
+                        💥 回原点 {p.stats.returnedToStartCount}
+                      </span>
+                      <span className="whitespace-nowrap rounded bg-sky-100 px-2 py-0.5 text-sky-800">
+                        🛝 滑梯 {p.stats.slidesTaken}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* 底部固定操作栏 */}
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-amber-900/10 bg-[#FAF3E3] px-3.5 py-3 sm:justify-end sm:px-5">
+          {onLeave && (
+            <button
+              type="button"
+              onClick={onLeave}
+              className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-xs font-bold text-stone-700 hover:bg-stone-100 sm:text-sm"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>退出房间</span>
+            </button>
+          )}
+          {isHost ? (
+            <button
+              type="button"
+              onClick={onRestart}
+              className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-amber-600 px-4 py-2 text-xs font-extrabold text-white shadow-md hover:bg-amber-500 sm:flex-none sm:px-5 sm:py-2.5 sm:text-sm"
+            >
+              <RotateCcw className="h-4 w-4" />
+              <span>返回大厅再来一局</span>
+            </button>
+          ) : (
+            <span className="flex-1 text-center text-xs font-medium text-stone-500 sm:flex-none">
+              等待房主发起下一局探险…
+            </span>
+          )}
         </div>
       </div>
     </div>

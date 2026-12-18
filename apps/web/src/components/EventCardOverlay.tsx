@@ -129,6 +129,20 @@ const CARD_THEMES: Record<EventCardKind, CardTheme> = {
     badgeBg: 'bg-rose-500 text-white',
     rayColor: 'rgba(251, 113, 133, 0.25)',
   },
+  ally_assist: {
+    border: 'border-indigo-300',
+    gradient: 'linear-gradient(160deg, rgba(49,46,129,0.96) 0%, rgba(15,23,42,0.97) 58%, rgba(30,58,138,0.98) 100%)',
+    glow: '0 0 60px rgba(99, 102, 241, 0.58)',
+    badgeBg: 'bg-indigo-500 text-white',
+    rayColor: 'rgba(129, 140, 248, 0.26)',
+  },
+  team_ultimate: {
+    border: 'border-amber-300',
+    gradient: 'linear-gradient(160deg, rgba(109,40,217,0.96) 0%, rgba(24,24,27,0.98) 54%, rgba(180,83,9,0.96) 100%)',
+    glow: '0 0 68px rgba(245, 158, 11, 0.65)',
+    badgeBg: 'bg-gradient-to-r from-violet-500 to-amber-500 text-white',
+    rayColor: 'rgba(251, 191, 36, 0.28)',
+  },
 };
 
 /** 3D 多层视差浮雕事件结果卡片舞台 */

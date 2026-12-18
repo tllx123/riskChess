@@ -5,6 +5,7 @@ import {
   COLLISION_KICK_STEPS,
   COLLISION_STEAL_CASH,
   FATE_EVENTS,
+  FATE_STAR_CHASE_STEPS,
   FLIGHT_STYLE_CONFIG,
   GAMBLE_SUCCESS_MIN_ROLL,
   GUST_HORN_RETREAT_STEPS,
@@ -23,7 +24,28 @@ import {
   SHOP_ITEM_MAP,
   SHOP_MAX_REFRESHES,
   SHOP_REFRESH_COST,
+  SWAP_FINISH_SAFE_ZONE,
+  SWAP_SCROLL_MAX_DISTANCE,
   TACTIC_SLOT_LIMIT,
+  TEAM_ALLY_MEET_INSPIRE_CASH,
+  TEAM_ASSIST_MAX_DISTANCE,
+  TEAM_ASSIST_REWARD_CASH,
+  TEAM_BOND_GAIN_ALLY_MEET,
+  TEAM_BOND_GAIN_ASSIST,
+  TEAM_BOND_GAIN_FINISH_FIRST,
+  TEAM_BOND_GAIN_HAZARD_COUNTER,
+  TEAM_BOND_GAIN_PIONEER,
+  TEAM_BOND_GAIN_SHOP_TRANSFER,
+  TEAM_BOND_GAIN_SHORTCUT,
+  TEAM_BOND_MAX,
+  TEAM_META,
+  TEAM_PIONEER_CASH_GRANT,
+  TEAM_PIONEER_ROLL_MAX,
+  TEAM_PIONEER_ROLL_MIN,
+  TEAM_SHOP_MAX_TRANSFERS,
+  TEAM_SHOP_TRANSFER_CASH,
+  TEAM_ULTIMATE_PULL_BEHIND_STEPS,
+  TEAM_ULTIMATE_SUPPLY_CASH,
   WEB_BOLA_STEP_CAP,
   WIND_SCROLL_BONUS_STEPS,
   computeBribeRequirement,
@@ -45,6 +67,9 @@ import {
   type PlayerState,
   type RoomSlot,
   type ShopOffer,
+  type TeamBondState,
+  type TeamId,
+  type TeamUltimateKind,
 } from '@risk-chess/shared';
 
 export interface EngineResult {
@@ -56,6 +81,7 @@ export interface EngineResult {
 export class GameEngine {
   public state: GameState;
   private rng: () => number;
+  private actionFlights: FlightMoveEvent[] = [];
 
   constructor(initialState: GameState, rng: () => number = Math.random) {
     this.state = initialState;
@@ -101,6 +127,9 @@ export class GameEngine {
       debuffs: {},
       skipTurns: 0,
       connected: slot.connected,
+      teamId: slot.teamId,
+      finishedAtFinish: false,
+      shopTransferCount: 0,
       stats: {
         hazardsCountered: 0,
         hazardsFailed: 0,
@@ -113,8 +142,18 @@ export class GameEngine {
       },
     }));
 
+    const teamBonds: Partial<Record<TeamId, TeamBondState>> = {};
+    if (config.teamMode === 'team_2v2') {
+      for (const p of players) {
+        if (p.teamId && !teamBonds[p.teamId]) {
+          teamBonds[p.teamId] = { energy: 0, shieldCount: 0, usedCount: 0 };
+        }
+      }
+    }
+
+    const now = Date.now();
     const deadline =
-      config.turnTimeoutSeconds > 0 ? Date.now() + config.turnTimeoutSeconds * 1000 : null;
+      config.turnTimeoutSeconds > 0 ? now + config.turnTimeoutSeconds * 1000 : null;
 
     const initialState: GameState = {
       config,
@@ -128,26 +167,35 @@ export class GameEngine {
       currentPlayerIndex: 0,
       pendingAction: { type: 'PREP_SHOP' },
       lastFlight: null,
+      lastFlightBatch: [],
       lastDice: null,
       lastWalk: null,
       lastEventCard: null,
       lastBroadcast: {
         seq: 1,
         tone: 'info',
-        title: '探险整备阶段开启',
-        detail: `全员发放 ${config.startingCash} 金币！快逛动态货架采买防具与战术卡吧。`,
+        title: config.teamMode === 'team_2v2' ? '双人组队整备开启' : '探险整备阶段开启',
+        detail:
+          config.teamMode === 'team_2v2'
+            ? `全员发放 ${config.startingCash} 金币！可与队友商议分工配装或直接赠金支援。`
+            : `全员发放 ${config.startingCash} 金币！快逛动态货架采买防具与战术卡吧。`,
       },
       logs: [
         {
           id: randomUUID(),
           round: 1,
           tone: 'system',
-          text: `秘境征途开启（主路 ${config.boardLength} 格${branches.length > 0 ? ` + ${branches.length} 处险道岔路` : ''}）！全员获得 ${config.startingCash} 金币启动资金，进入起点商店整备。`,
-          timestamp: Date.now(),
+          text: `${
+            config.teamMode === 'team_2v2' ? '🤝 双人组队秘境征途开启' : '秘境征途开启'
+          }（主路 ${config.boardLength} 格${branches.length > 0 ? ` + ${branches.length} 处险道岔路` : ''}）！全员获得 ${config.startingCash} 金币启动资金，进入起点商店整备。`,
+          timestamp: now,
         },
       ],
       winnerId: null,
+      winnerTeamId: null,
       winReason: null,
+      teamBonds: config.teamMode === 'team_2v2' ? teamBonds : undefined,
+      startedAt: now,
       turnDeadlineAt: deadline,
       seqCounter: 1,
     };
@@ -165,6 +213,7 @@ export class GameEngine {
     if (this.state.phase === 'GAME_OVER') {
       return { ok: false, error: '本局游戏已结束' };
     }
+    this.actionFlights = [];
 
     switch (action.type) {
       case 'SHOP_BUY':
@@ -191,6 +240,14 @@ export class GameEngine {
         return this.handleResolveCollision(playerId, action.choice);
       case 'RESOLVE_PUSH_LUCK':
         return this.handleResolvePushLuck(playerId, action.push);
+      case 'RESOLVE_ALLY_MEET':
+        return this.handleResolveAllyMeet(playerId, action.choice, action.instanceId);
+      case 'RESOLVE_PIONEER_ASSIST':
+        return this.handleResolvePioneerAssist(playerId, action.choice, action.instanceId);
+      case 'TEAM_TRANSFER_CASH':
+        return this.handleTeamTransferCash(playerId);
+      case 'TEAM_ULTIMATE':
+        return this.handleTeamUltimate(playerId, action.kind);
       default:
         return { ok: false, error: '未知操作指令' };
     }
@@ -236,7 +293,7 @@ export class GameEngine {
     partner?: { id: string; fromIndex: number; toIndex: number }
   ): void {
     const durationMs = FLIGHT_STYLE_CONFIG[kind].durationMs;
-    this.state.lastFlight = {
+    const flight: FlightMoveEvent = {
       seq: this.nextSeq(),
       kind,
       playerId,
@@ -248,6 +305,9 @@ export class GameEngine {
       partnerToIndex: partner?.toIndex,
       durationMs,
     };
+    this.state.lastFlight = flight;
+    this.actionFlights.push(flight);
+    this.state.lastFlightBatch = [...this.actionFlights];
   }
 
   private emitDice(
@@ -314,6 +374,36 @@ export class GameEngine {
 
   private getProgressRank(pos: number): number {
     return this.state.nodes[pos]?.progressRank ?? pos;
+  }
+
+  private isTeamMode(): boolean {
+    return this.state.config.teamMode === 'team_2v2';
+  }
+
+  private areTeammates(a?: PlayerState | null, b?: PlayerState | null): boolean {
+    return Boolean(this.isTeamMode() && a?.teamId && b?.teamId && a.id !== b.id && a.teamId === b.teamId);
+  }
+
+  private getTeammate(player: PlayerState): PlayerState | undefined {
+    if (!this.isTeamMode() || !player.teamId) return undefined;
+    return this.state.players.find((p) => this.areTeammates(player, p));
+  }
+
+  private addTeamBond(teamId: TeamId | undefined, delta: number, reason?: string): void {
+    if (!this.isTeamMode() || !teamId || delta <= 0) return;
+    if (!this.state.teamBonds) this.state.teamBonds = {};
+    const cur = this.state.teamBonds[teamId] ?? { energy: 0, shieldCount: 0, usedCount: 0 };
+    const prev = cur.energy;
+    cur.energy = Math.min(TEAM_BOND_MAX, prev + delta);
+    this.state.teamBonds[teamId] = cur;
+    if (prev < TEAM_BOND_MAX && cur.energy >= TEAM_BOND_MAX) {
+      const meta = TEAM_META[teamId];
+      this.emitBroadcast(
+        'success',
+        `${meta.emoji} ${meta.shortName} 合体技就绪！`,
+        `${reason ? `${reason}，` : ''}羁绊能量已满 100，回合行动前可随时释放合体技！`
+      );
+    }
   }
 
   private stepForwardFrom(pos: number): number {
@@ -683,6 +773,7 @@ export class GameEngine {
 
   /** 离店时清除当次购入标记，使其转为正式旧装备 */
   private clearShopSessionMarks(player: PlayerState): void {
+    player.shopTransferCount = 0;
     for (const item of player.inventory) {
       delete item.boughtThisShopPrice;
       delete item.offerId;
@@ -691,6 +782,50 @@ export class GameEngine {
       delete card.boughtThisShopPrice;
       delete card.offerId;
     }
+  }
+
+  /** 双人组队：在商店阶段向队友转账支援金币 */
+  private handleTeamTransferCash(playerId: string): EngineResult {
+    if (!this.isTeamMode()) {
+      return { ok: false, error: '仅双人组队模式支持队内转账' };
+    }
+    const player = this.getPlayer(playerId);
+    if (!player) return { ok: false, error: '玩家不存在' };
+    const teammate = this.getTeammate(player);
+    if (!teammate) return { ok: false, error: '未找到你的队友' };
+
+    const canTransferInPrep = this.state.phase === 'PREP_SHOP' && !player.prepReady;
+    const canTransferInPassing =
+      this.state.phase === 'PASSING_SHOP' &&
+      this.state.pendingAction?.type === 'PASSING_SHOP' &&
+      this.state.pendingAction.playerId === playerId;
+    if (!canTransferInPrep && !canTransferInPassing) {
+      return { ok: false, error: '只能在商店整备期间向队友赠金' };
+    }
+
+    const usedTransfers = player.shopTransferCount ?? 0;
+    if (usedTransfers >= TEAM_SHOP_MAX_TRANSFERS) {
+      return { ok: false, error: `每次逛店最多只能向队友转账 ${TEAM_SHOP_MAX_TRANSFERS} 次` };
+    }
+    if (player.cash < TEAM_SHOP_TRANSFER_CASH) {
+      return { ok: false, error: `金币不足 ${TEAM_SHOP_TRANSFER_CASH}，无法赠金支援队友` };
+    }
+
+    player.cash -= TEAM_SHOP_TRANSFER_CASH;
+    teammate.cash += TEAM_SHOP_TRANSFER_CASH;
+    player.shopTransferCount = usedTransfers + 1;
+    this.addTeamBond(player.teamId, TEAM_BOND_GAIN_SHOP_TRANSFER, '队内支援');
+
+    this.pushLog(
+      'good',
+      `🤝 ${player.avatar} ${player.name} 在商栈向队友 ${teammate.name} 支援 ${TEAM_SHOP_TRANSFER_CASH} 金币（羁绊 +${TEAM_BOND_GAIN_SHOP_TRANSFER}）！`
+    );
+    this.emitBroadcast(
+      'info',
+      '🤝 队内资金支援！',
+      `${player.name} 给队友 ${teammate.name} 转账 ${TEAM_SHOP_TRANSFER_CASH} 金`
+    );
+    return { ok: true };
   }
 
   /** 离开商店（开局整备或局内商店） */
@@ -879,7 +1014,33 @@ export class GameEngine {
       case 'swap_scroll': {
         const target = this.getPlayer(action.targetPlayerId ?? '');
         if (!target || target.id === player.id) {
-          return { ok: false, error: '请选择有效的对手作为目标' };
+          return { ok: false, error: '请选择有效的目标玩家' };
+        }
+        if (target.finishedAtFinish || target.position === this.state.finishIndex) {
+          return { ok: false, error: '该探险家已抵达终点，无法指定为目标' };
+        }
+        const isTargetTeammate = this.areTeammates(player, target);
+        if (def.activeEffect !== 'swap_scroll' && isTargetTeammate) {
+          return { ok: false, error: '双人组队模式下不可对队友使用互坑战术卡！' };
+        }
+        if (def.activeEffect === 'swap_scroll') {
+          const targetDistToFinish =
+            this.state.finishIndex - this.getProgressRank(target.position);
+          if (targetDistToFinish <= SWAP_FINISH_SAFE_ZONE) {
+            return {
+              ok: false,
+              error: `${target.name} 已进入终点 ${SWAP_FINISH_SAFE_ZONE} 格冲刺保护区，免疫空间换位！`,
+            };
+          }
+          const swapDist = Math.abs(
+            this.getProgressRank(player.position) - this.getProgressRank(target.position)
+          );
+          if (swapDist > SWAP_SCROLL_MAX_DISTANCE) {
+            return {
+              ok: false,
+              error: `目标距离你 ${swapDist} 格，超出空间错位卷轴 ${SWAP_SCROLL_MAX_DISTANCE} 格最大射程！`,
+            };
+          }
         }
         if (
           def.activeEffect === 'thief_fox' &&
@@ -891,9 +1052,11 @@ export class GameEngine {
 
         consumeUsed();
         player.usedActiveThisTurn = true;
-        player.stats.sabotagesUsed += 1;
+        if (!isTargetTeammate) {
+          player.stats.sabotagesUsed += 1;
+        }
 
-        if (this.tryBlockSabotageWithDoll(target, player, def.name)) {
+        if (!isTargetTeammate && this.tryBlockSabotageWithDoll(target, player, def.name)) {
           return { ok: true };
         }
 
@@ -988,32 +1151,38 @@ export class GameEngine {
           const targetOld = target.position;
           player.position = targetOld;
           target.position = myOld;
+          const isTacticalAllySwap = this.areTeammates(player, target);
           this.emitFlight(
             'swap',
             player.id,
             myOld,
             targetOld,
-            `🌀 空间换位 #${myOld}⇄#${targetOld}`,
+            `${isTacticalAllySwap ? '🤝 队友战术换位' : '🌀 空间换位'} #${myOld}⇄#${targetOld}`,
             { id: target.id, fromIndex: targetOld, toIndex: myOld }
           );
           this.emitEventCard(player, {
-            kind: 'sabotage',
+            kind: isTacticalAllySwap ? 'ally_assist' : 'sabotage',
             heroEmoji: '🌀',
-            title: '空间错位大挪移！',
-            subtitle: `${player.name} 与 ${target.name} 互换位置`,
-            badgeText: '空间换位',
+            title: isTacticalAllySwap ? '队友战术空间换位！' : '空间错位大挪移！',
+            subtitle: `${player.name} 与${isTacticalAllySwap ? '队友 ' : ' '}${target.name} 互换位置`,
+            badgeText: isTacticalAllySwap ? '双人协同' : '空间换位',
             itemEmoji: def.emoji,
             itemName: def.name,
             chips: [
               { label: `${player.name} #${myOld} → #${targetOld}`, tone: 'good' },
-              { label: `${target.name} #${targetOld} → #${myOld}`, tone: 'bad' },
+              {
+                label: `${target.name} #${targetOld} → #${myOld}`,
+                tone: isTacticalAllySwap ? 'neutral' : 'bad',
+              },
+              { label: '本回合行动结束', tone: 'neutral' },
             ],
           });
           this.pushLog(
-            'sabotage',
-            `${player.avatar} ${player.name} 撕开【空间错位卷轴】，与 ${target.name} 互换位置（#${myOld} ⇄ #${targetOld}）！`
+            isTacticalAllySwap ? 'good' : 'sabotage',
+            `${player.avatar} ${player.name} 撕开【空间错位卷轴】，与${isTacticalAllySwap ? '队友 ' : ''}${target.name} 互换位置（#${myOld} ⇄ #${targetOld}）并结束本回合！`
           );
           this.emitBroadcast('warning', '空间大挪移！', `${player.name} 与 ${target.name} 互换了位置！`);
+          this.advanceTurn();
           return { ok: true };
         }
 
@@ -1072,6 +1241,9 @@ export class GameEngine {
     const player = this.getCurrentPlayer();
     if (player.id !== playerId) {
       return { ok: false, error: '还没轮到你的回合' };
+    }
+    if (player.finishedAtFinish) {
+      return { ok: false, error: '你已抵达终点，请使用先驱守望援护队友' };
     }
     this.executeRollDice(player, mode);
     return { ok: true };
@@ -1192,43 +1364,48 @@ export class GameEngine {
           player.position = finishIndex;
           delete player.activeRollBuffs.glideSkip;
           this.emitWalk(player.id, walkPath, diceSeq);
-          this.declareWinner(player, '率先成功抵达星陨荣耀终点！');
+          this.handlePlayerReachFinish(player, '率先成功抵达星陨荣耀终点！');
           return;
         }
         direction = -1;
         this.pushLog('bad', `${player.avatar} ${player.name} 冲过终点线，剩余 ${remaining} 步向后反弹！`);
       }
 
-      // 途经玩家埋放的香蕉皮陷阱
+      // 途经玩家埋放的香蕉皮陷阱（自身与队友免疫友伤，不触发不销毁）
       if (node.trap && node.trap.itemId === 'item_banana_trap') {
-        const trapOwner = node.trap.ownerName;
-        node.trap = null;
-        const retreatTo = this.stepBackwardFrom(currentPos, BANANA_RETREAT_STEPS);
-        player.position = retreatTo;
-        delete player.activeRollBuffs.glideSkip;
-        this.emitWalk(player.id, walkPath, diceSeq);
-        this.emitFlight(
-          'slide_down',
-          player.id,
-          currentPos,
-          retreatTo,
-          `🍌 踩中香蕉皮退 ${BANANA_RETREAT_STEPS} 格`
-        );
-        this.emitEventCard(player, {
-          kind: 'banana_slip',
-          heroEmoji: '🍌',
-          title: '踩中秘境香蕉皮！',
-          subtitle: `${trapOwner} 偷偷埋下的恶作剧陷阱`,
-          badgeText: '陷阱触发',
-          chips: [{ label: `滑退 ${BANANA_RETREAT_STEPS} 格 (#${currentPos} → #${retreatTo})`, tone: 'bad' }],
-        });
-        this.pushLog(
-          'sabotage',
-          `${player.avatar} ${player.name} 在第 ${currentPos} 格踩到 ${trapOwner} 埋的香蕉皮，滑退至第 ${retreatTo} 格！`
-        );
-        this.emitBroadcast('warning', '哎呀滑倒啦！', `${player.name} 踩中香蕉皮滑退 ${BANANA_RETREAT_STEPS} 格`);
-        this.advanceTurn();
-        return;
+        const trapOwnerPlayer = this.getPlayer(node.trap.ownerId);
+        const isFriendlyTrap =
+          node.trap.ownerId === player.id || this.areTeammates(player, trapOwnerPlayer);
+        if (!isFriendlyTrap) {
+          const trapOwner = node.trap.ownerName;
+          node.trap = null;
+          const retreatTo = this.stepBackwardFrom(currentPos, BANANA_RETREAT_STEPS);
+          player.position = retreatTo;
+          delete player.activeRollBuffs.glideSkip;
+          this.emitWalk(player.id, walkPath, diceSeq);
+          this.emitFlight(
+            'slide_down',
+            player.id,
+            currentPos,
+            retreatTo,
+            `🍌 踩中香蕉皮退 ${BANANA_RETREAT_STEPS} 格`
+          );
+          this.emitEventCard(player, {
+            kind: 'banana_slip',
+            heroEmoji: '🍌',
+            title: '踩中秘境香蕉皮！',
+            subtitle: `${trapOwner} 偷偷埋下的恶作剧陷阱`,
+            badgeText: '陷阱触发',
+            chips: [{ label: `滑退 ${BANANA_RETREAT_STEPS} 格 (#${currentPos} → #${retreatTo})`, tone: 'bad' }],
+          });
+          this.pushLog(
+            'sabotage',
+            `${player.avatar} ${player.name} 在第 ${currentPos} 格踩到 ${trapOwner} 埋的香蕉皮，滑退至第 ${retreatTo} 格！`
+          );
+          this.emitBroadcast('warning', '哎呀滑倒啦！', `${player.name} 踩中香蕉皮滑退 ${BANANA_RETREAT_STEPS} 格`);
+          this.advanceTurn();
+          return;
+        }
       }
 
       // 途经秘境险道岔路口（且仍有剩余步数需要走出）
@@ -1308,7 +1485,7 @@ export class GameEngine {
         `${player.avatar} ${player.name} 触发【羽翼滑翔伞】，凌空越过第 ${currentPos} 格安全落在第 ${glideTo} 格！`
       );
       if (glideTo === finishIndex) {
-        this.declareWinner(player, '借助羽翼滑翔伞飞越天堑夺冠！');
+        this.handlePlayerReachFinish(player, '借助羽翼滑翔伞飞越天堑夺冠！');
         return;
       }
       this.resolveLandingNode(player, glideTo, 0);
@@ -1359,11 +1536,11 @@ export class GameEngine {
     const finishIndex = this.state.finishIndex;
 
     if (nodeIndex === finishIndex) {
-      this.declareWinner(player, '率先登顶星陨荣耀终点！');
+      this.handlePlayerReachFinish(player, '率先登顶星陨荣耀终点！');
       return;
     }
 
-    // 同格碰撞搞事：停靠在非起点/终点/营地/商店格时，与格上对手触发踹飞或劫财
+    // 同格交互：非起点/终点/营地/商店格时，先检测敌方碰撞，否则在双人组队模式下触发同格双人集结
     if (
       chainDepth === 0 &&
       node.type !== 'start' &&
@@ -1372,7 +1549,11 @@ export class GameEngine {
       node.type !== 'shop'
     ) {
       const opponents = this.state.players.filter(
-        (p) => p.id !== player.id && p.position === nodeIndex
+        (p) =>
+          p.id !== player.id &&
+          !p.finishedAtFinish &&
+          p.position === nodeIndex &&
+          !this.areTeammates(player, p)
       );
       if (opponents.length > 0) {
         opponents.sort(
@@ -1394,6 +1575,28 @@ export class GameEngine {
           `${player.avatar} ${player.name} 与 ${target.name} 在第 ${nodeIndex} 格狭路相逢！`
         );
         return;
+      }
+
+      if (this.isTeamMode()) {
+        const teammateOnSameTile = this.state.players.find(
+          (p) => this.areTeammates(player, p) && !p.finishedAtFinish && p.position === nodeIndex
+        );
+        if (teammateOnSameTile) {
+          this.state.phase = 'ALLY_MEET_DECISION';
+          this.state.pendingAction = {
+            type: 'ALLY_MEET_DECISION',
+            playerId: player.id,
+            teammateId: teammateOnSameTile.id,
+            nodeIndex,
+            chainDepth: 1,
+          };
+          this.refreshDeadline();
+          this.pushLog(
+            'good',
+            `🤝 ${player.avatar} ${player.name} 与队友 ${teammateOnSameTile.name} 在第 ${nodeIndex} 格会师集结！`
+          );
+          return;
+        }
       }
     }
 
@@ -1486,6 +1689,7 @@ export class GameEngine {
         const targetIndex = node.slideTargetIndex ?? Math.min(finishIndex - 1, nodeIndex + 6);
         player.position = targetIndex;
         player.stats.shortcutsTaken += 1;
+        this.addTeamBond(player.teamId, TEAM_BOND_GAIN_SHORTCUT, '风洞捷径协同');
         this.emitFlight(
           'shortcut_up',
           player.id,
@@ -1516,6 +1720,28 @@ export class GameEngine {
       }
       case 'slide_down': {
         const targetIndex = node.slideTargetIndex ?? Math.max(0, nodeIndex - 8);
+        const teamBond = player.teamId ? this.state.teamBonds?.[player.teamId] : undefined;
+        if (this.isTeamMode() && teamBond && teamBond.shieldCount > 0) {
+          teamBond.shieldCount -= 1;
+          this.emitEventCard(player, {
+            kind: 'hook_save',
+            heroEmoji: '🛡️',
+            title: '秘境双人结界生效！',
+            subtitle: `消耗 1 层团队结界护盾，稳稳托住滑崖坠落`,
+            badgeText: '结界护佑',
+            chips: [
+              { label: `保住身位 #${nodeIndex}`, tone: 'good' },
+              { label: `剩余结界 ${teamBond.shieldCount} 层`, tone: 'neutral' },
+            ],
+          });
+          this.pushLog(
+            'good',
+            `🛡️ ${player.avatar} ${player.name} 触发【秘境双人结界】护盾，完美免疫第 ${nodeIndex} 格滑梯坠落！`
+          );
+          this.advanceTurn();
+          return;
+        }
+
         const hasHook = player.inventory.some(
           (it) => SHOP_ITEM_MAP[it.itemId]?.passiveKind === 'prevent_slide'
         );
@@ -1542,6 +1768,32 @@ export class GameEngine {
       case 'hazard': {
         node.revealed = true;
         const hazardId = node.hazardId ?? 'hz_fire_ember';
+        const hz = HAZARD_EVENT_MAP[hazardId];
+        const teamBond = player.teamId ? this.state.teamBonds?.[player.teamId] : undefined;
+        if (this.isTeamMode() && teamBond && teamBond.shieldCount > 0 && hz && hz.dangerLevel <= 2) {
+          teamBond.shieldCount -= 1;
+          player.stats.hazardsCountered += 1;
+          const bonus = hz.successBonusCash + (player.pushLuckActive ? PUSH_LUCK_BONUS_CASH : 0);
+          player.cash += bonus;
+          this.emitEventCard(player, {
+            kind: 'hazard_success',
+            heroEmoji: '🛡️',
+            title: `秘境双人结界抵御【${hz.title}】！`,
+            subtitle: `消耗 1 层团队结界护盾挡下 ${hz.dangerLevel}★ 危机`,
+            badgeText: '结界挡灾',
+            chips: [
+              { label: `+${bonus} 金币`, tone: 'gold' },
+              { label: `剩余结界 ${teamBond.shieldCount} 层`, tone: 'neutral' },
+            ],
+          });
+          this.pushLog(
+            'good',
+            `🛡️ ${player.avatar} ${player.name} 消耗 1 层【秘境双人结界】直接化解【${hz.title}】并获 ${bonus} 金！`
+          );
+          this.advanceTurn();
+          return;
+        }
+
         this.state.phase = 'HAZARD_DECISION';
         this.state.pendingAction = {
           type: 'HAZARD_DECISION',
@@ -1551,7 +1803,6 @@ export class GameEngine {
           chainDepth,
         };
         this.refreshDeadline();
-        const hz = HAZARD_EVENT_MAP[hazardId];
         this.pushLog(
           'bad',
           `${player.avatar} ${player.name} 遭遇意外【${hz?.emoji ?? '⚠️'} ${hz?.title ?? '秘境危机'}】！等待博弈抉择…`
@@ -1630,6 +1881,364 @@ export class GameEngine {
 
     // 碰撞处理完后继续结算本节点原有事件（chainDepth=1 防止再次触发碰撞）
     this.resolveLandingNode(player, pending.nodeIndex, pending.chainDepth);
+    return { ok: true };
+  }
+
+  /** 双人组队：处理同格双人集结抉择（合力鼓舞 vs 赠予装备） */
+  private handleResolveAllyMeet(
+    playerId: string,
+    choice: 'inspire' | 'give_item',
+    instanceId?: string
+  ): EngineResult {
+    if (
+      this.state.phase !== 'ALLY_MEET_DECISION' ||
+      this.state.pendingAction?.type !== 'ALLY_MEET_DECISION'
+    ) {
+      return { ok: false, error: '当前不在双人同格集结阶段' };
+    }
+    const pending = this.state.pendingAction;
+    if (pending.playerId !== playerId) {
+      return { ok: false, error: '不是你的同格集结抉择' };
+    }
+
+    const player = this.getPlayer(playerId)!;
+    const teammate = this.getPlayer(pending.teammateId);
+    this.state.pendingAction = null;
+
+    if (teammate && !teammate.finishedAtFinish) {
+      if (choice === 'give_item') {
+        if (!instanceId) {
+          this.state.phase = 'ALLY_MEET_DECISION';
+          this.state.pendingAction = pending;
+          return { ok: false, error: '请选择要传给队友的装备' };
+        }
+        let sourceList = player.inventory;
+        let idx = sourceList.findIndex((it) => it.instanceId === instanceId);
+        let isTactic = false;
+        if (idx === -1) {
+          sourceList = player.tacticCards;
+          idx = sourceList.findIndex((it) => it.instanceId === instanceId);
+          isTactic = true;
+        }
+        if (idx === -1) {
+          this.state.phase = 'ALLY_MEET_DECISION';
+          this.state.pendingAction = pending;
+          return { ok: false, error: '背包或战术卡槽中找不到该装备' };
+        }
+        const destList = isTactic ? teammate.tacticCards : teammate.inventory;
+        const destLimit = isTactic ? TACTIC_SLOT_LIMIT : this.state.config.inventoryLimit;
+        if (destList.length >= destLimit) {
+          this.state.phase = 'ALLY_MEET_DECISION';
+          this.state.pendingAction = pending;
+          return { ok: false, error: `队友 ${teammate.name} 的${isTactic ? '战术卡槽' : '防具行囊'}已满` };
+        }
+
+        const [transferred] = sourceList.splice(idx, 1);
+        delete transferred.boughtThisShopPrice;
+        delete transferred.offerId;
+        destList.push(transferred);
+        const def = SHOP_ITEM_MAP[transferred.itemId];
+        this.addTeamBond(player.teamId, TEAM_BOND_GAIN_ALLY_MEET, '双人同格传装');
+
+        this.emitEventCard(player, {
+          kind: 'ally_assist',
+          heroEmoji: '🤝',
+          title: '双人同格集结 · 装备补给！',
+          subtitle: `${player.name} 将【${def?.name ?? '装备'}】传给了队友 ${teammate.name}`,
+          badgeText: '同格互助',
+          itemEmoji: def?.emoji,
+          itemName: def?.name,
+          chips: [
+            { label: `传递【${def?.name ?? '装备'}】`, tone: 'good' },
+            { label: `羁绊 +${TEAM_BOND_GAIN_ALLY_MEET}`, tone: 'gold' },
+          ],
+        });
+        this.pushLog(
+          'good',
+          `🤝 ${player.avatar} ${player.name} 与队友 ${teammate.name} 在第 ${pending.nodeIndex} 格集结，赠出【${def?.emoji ?? '🎒'} ${def?.name ?? '装备'}】（羁绊 +${TEAM_BOND_GAIN_ALLY_MEET}）！`
+        );
+      } else {
+        player.cash += TEAM_ALLY_MEET_INSPIRE_CASH;
+        teammate.cash += TEAM_ALLY_MEET_INSPIRE_CASH;
+        this.addTeamBond(player.teamId, TEAM_BOND_GAIN_ALLY_MEET, '双人同格鼓舞');
+
+        this.emitEventCard(player, {
+          kind: 'ally_assist',
+          heroEmoji: '✨',
+          title: '双人同格集结 · 合力鼓舞！',
+          subtitle: `${player.name} 与队友 ${teammate.name} 会师士气大振`,
+          badgeText: '同格鼓舞',
+          chips: [
+            { label: `双方各 +${TEAM_ALLY_MEET_INSPIRE_CASH} 金`, tone: 'gold' },
+            { label: `羁绊 +${TEAM_BOND_GAIN_ALLY_MEET}`, tone: 'good' },
+          ],
+        });
+        this.pushLog(
+          'good',
+          `🤝 ${player.avatar} ${player.name} 与队友 ${teammate.name} 同格会师鼓舞，双方各获 ${TEAM_ALLY_MEET_INSPIRE_CASH} 金（羁绊 +${TEAM_BOND_GAIN_ALLY_MEET}）！`
+        );
+      }
+    }
+
+    this.resolveLandingNode(player, pending.nodeIndex, pending.chainDepth);
+    return { ok: true };
+  }
+
+  /** 双人组队：已登顶玩家的先驱守望援护回合 */
+  private handleResolvePioneerAssist(
+    playerId: string,
+    choice: 'boost_roll' | 'grant_cash' | 'transfer_item',
+    instanceId?: string
+  ): EngineResult {
+    if (
+      this.state.phase !== 'PIONEER_ASSIST' ||
+      this.state.pendingAction?.type !== 'PIONEER_ASSIST'
+    ) {
+      return { ok: false, error: '当前不在先驱守望援护阶段' };
+    }
+    const pending = this.state.pendingAction;
+    if (pending.playerId !== playerId) {
+      return { ok: false, error: '不是你的先驱守望回合' };
+    }
+
+    const player = this.getPlayer(playerId)!;
+    const teammate = this.getPlayer(pending.teammateId);
+    if (!teammate || teammate.finishedAtFinish) {
+      this.state.pendingAction = null;
+      this.advanceTurn();
+      return { ok: true };
+    }
+
+    if (choice === 'transfer_item') {
+      if (!instanceId) {
+        return { ok: false, error: '请选择要传送给队友的装备' };
+      }
+      let sourceList = player.inventory;
+      let idx = sourceList.findIndex((it) => it.instanceId === instanceId);
+      let isTactic = false;
+      if (idx === -1) {
+        sourceList = player.tacticCards;
+        idx = sourceList.findIndex((it) => it.instanceId === instanceId);
+        isTactic = true;
+      }
+      if (idx === -1) {
+        return { ok: false, error: '背包或战术卡槽中找不到该装备' };
+      }
+      const destList = isTactic ? teammate.tacticCards : teammate.inventory;
+      const destLimit = isTactic ? TACTIC_SLOT_LIMIT : this.state.config.inventoryLimit;
+      if (destList.length >= destLimit) {
+        return { ok: false, error: `队友 ${teammate.name} 的${isTactic ? '战术卡槽' : '防具行囊'}已满` };
+      }
+
+      this.state.pendingAction = null;
+      const [transferred] = sourceList.splice(idx, 1);
+      delete transferred.boughtThisShopPrice;
+      delete transferred.offerId;
+      destList.push(transferred);
+      const def = SHOP_ITEM_MAP[transferred.itemId];
+      this.addTeamBond(player.teamId, TEAM_BOND_GAIN_PIONEER, '先驱传装');
+
+      this.emitEventCard(teammate, {
+        kind: 'ally_assist',
+        heroEmoji: '🎁',
+        title: '先驱终点传送装备！',
+        subtitle: `已登顶队友 ${player.name} 远距传送补给`,
+        badgeText: '先驱守望',
+        itemEmoji: def?.emoji,
+        itemName: def?.name,
+        chips: [
+          { label: `获得【${def?.name ?? '装备'}】`, tone: 'good' },
+          { label: `羁绊 +${TEAM_BOND_GAIN_PIONEER}`, tone: 'gold' },
+        ],
+      });
+      this.pushLog(
+        'good',
+        `👑 ${player.avatar} ${player.name} 发动先驱守望，将【${def?.emoji ?? '🎒'} ${def?.name ?? '装备'}】传送给队友 ${teammate.name}！`
+      );
+      this.advanceTurn();
+      return { ok: true };
+    }
+
+    if (choice === 'grant_cash') {
+      this.state.pendingAction = null;
+      teammate.cash += TEAM_PIONEER_CASH_GRANT;
+      this.addTeamBond(player.teamId, TEAM_BOND_GAIN_PIONEER, '先驱空投');
+      this.emitEventCard(teammate, {
+        kind: 'ally_assist',
+        heroEmoji: '💰',
+        title: '先驱空投补给金！',
+        subtitle: `已登顶队友 ${player.name} 空投探险军费`,
+        badgeText: '先驱空投',
+        chips: [
+          { label: `+${TEAM_PIONEER_CASH_GRANT} 金币`, tone: 'gold' },
+          { label: `羁绊 +${TEAM_BOND_GAIN_PIONEER}`, tone: 'good' },
+        ],
+      });
+      this.pushLog(
+        'good',
+        `👑 ${player.avatar} ${player.name} 发动先驱空投，赠予队友 ${teammate.name} +${TEAM_PIONEER_CASH_GRANT} 金币！`
+      );
+      this.advanceTurn();
+      return { ok: true };
+    }
+
+    // boost_roll：先驱掷 1~3 点援护骰，直接推动队友前进并结算落地
+    this.state.pendingAction = null;
+    this.state.phase = 'TURN_ACTION';
+    const span = TEAM_PIONEER_ROLL_MAX - TEAM_PIONEER_ROLL_MIN + 1;
+    const roll = TEAM_PIONEER_ROLL_MIN + Math.floor(this.rng() * span);
+    const diceSeq = this.emitDice(player.id, [roll], 0, roll, false, `👑 先驱助推骰 (+${roll}步)`);
+    this.addTeamBond(player.teamId, TEAM_BOND_GAIN_PIONEER, '先驱助推');
+    this.pushLog(
+      'good',
+      `👑 ${player.avatar} ${player.name} 掷出先驱援护骰 ${roll} 点，助推队友 ${teammate.name} 向前推进！`
+    );
+    this.emitBroadcast('info', '👑 先驱援护助推！', `${player.name} 掷出 ${roll} 点助推 ${teammate.name}`);
+    this.movePlayerSteps(teammate, roll, false, diceSeq);
+    return { ok: true };
+  }
+
+  /** 双人组队：满 100 羁绊值在自己回合掷骰前释放 3 选 1 合体技 */
+  private handleTeamUltimate(playerId: string, kind: TeamUltimateKind): EngineResult {
+    if (!this.isTeamMode()) {
+      return { ok: false, error: '仅双人组队模式支持合体技' };
+    }
+    if (this.state.phase !== 'TURN_ACTION') {
+      return { ok: false, error: '只能在自己回合掷骰前释放双人合体技' };
+    }
+    const player = this.getCurrentPlayer();
+    if (player.id !== playerId) {
+      return { ok: false, error: '还没轮到你的回合' };
+    }
+    if (player.finishedAtFinish) {
+      return { ok: false, error: '你已抵达终点，请使用先驱守望援护队友' };
+    }
+    const teamId = player.teamId;
+    if (!teamId || !this.state.teamBonds?.[teamId]) {
+      return { ok: false, error: '未找到所属队伍羁绊状态' };
+    }
+    const bond = this.state.teamBonds[teamId]!;
+    if (bond.energy < TEAM_BOND_MAX) {
+      return { ok: false, error: `队伍羁绊能量不足 ${TEAM_BOND_MAX}（当前 ${bond.energy}）` };
+    }
+
+    const teammate = this.getTeammate(player);
+    const teamMeta = TEAM_META[teamId];
+
+    if (kind === 'team_shield') {
+      bond.energy -= TEAM_BOND_MAX;
+      bond.shieldCount += 2;
+      bond.usedCount += 1;
+      this.emitEventCard(player, {
+        kind: 'team_ultimate',
+        heroEmoji: '🛡️',
+        title: `合体技 · 秘境双人结界！`,
+        subtitle: `${teamMeta.emoji} ${teamMeta.name} 激活全队 2 层守护结界`,
+        badgeText: '双人合体技',
+        chips: [
+          { label: `结界护盾 +2 层（现 ${bond.shieldCount} 层）`, tone: 'good' },
+          { label: '可抵挡 1~2★ 危机或滑梯', tone: 'neutral' },
+        ],
+      });
+      this.pushLog(
+        'good',
+        `✨ ${player.avatar} ${player.name} 释放合体技【🛡️ 秘境双人结界】，${teamMeta.shortName}获得 2 层守护护盾！`
+      );
+      this.emitBroadcast('success', `${teamMeta.emoji} 释放秘境双人结界！`, `${teamMeta.shortName}获得 2 层自动护盾`);
+      return { ok: true };
+    }
+
+    if (kind === 'wind_pull') {
+      if (!teammate || teammate.finishedAtFinish) {
+        return { ok: false, error: '队友已登顶或不存在，无法发动疾风牵引' };
+      }
+      const myRank = this.getProgressRank(player.position);
+      const allyRank = this.getProgressRank(teammate.position);
+      if (Math.abs(myRank - allyRank) <= TEAM_ULTIMATE_PULL_BEHIND_STEPS) {
+        return {
+          ok: false,
+          error: `你们距离已足够近（差 ≤ ${TEAM_ULTIMATE_PULL_BEHIND_STEPS} 格），请选择结界或补给空投`,
+        };
+      }
+      const leader = myRank >= allyRank ? player : teammate;
+      const trailer = myRank >= allyRank ? teammate : player;
+      const fromIndex = trailer.position;
+      const destIndex = this.stepBackwardFrom(leader.position, TEAM_ULTIMATE_PULL_BEHIND_STEPS);
+      if (this.getProgressRank(destIndex) <= this.getProgressRank(fromIndex)) {
+        return { ok: false, error: '目标落点未能领先于当前位置，无法发动疾风牵引' };
+      }
+
+      bond.energy -= TEAM_BOND_MAX;
+      bond.usedCount += 1;
+      trailer.position = destIndex;
+      this.emitFlight(
+        'shortcut_up',
+        trailer.id,
+        fromIndex,
+        destIndex,
+        `🚀 疾风牵引 #${fromIndex}→#${destIndex}`
+      );
+      this.emitEventCard(player, {
+        kind: 'team_ultimate',
+        heroEmoji: '🚀',
+        title: `合体技 · 疾风牵引！`,
+        subtitle: `${leader.name} 甩出牵引索将 ${trailer.name} 飞拉至前线身边`,
+        badgeText: '双人合体技',
+        chips: [
+          { label: `${trailer.name} #${fromIndex} → #${destIndex}`, tone: 'good' },
+          { label: '会师前线共进退', tone: 'gold' },
+        ],
+      });
+      this.pushLog(
+        'good',
+        `🚀 ${player.avatar} ${player.name} 释放合体技【疾风牵引】，将队友 ${trailer.name} 从 #${fromIndex} 一路飞拉至 #${destIndex}！`
+      );
+      this.emitBroadcast('success', `${teamMeta.emoji} 疾风牵引起飞！`, `${trailer.name} 飞跃至 #${destIndex} 与队友会师`);
+      return { ok: true };
+    }
+
+    // supply_drop：全队每人 +300 金 + 随机 1 张战术卡
+    bond.energy -= TEAM_BOND_MAX;
+    bond.usedCount += 1;
+    const tacticPool = SHOP_ITEMS.filter(
+      (it) => it.slotKind === 'tactic' && (this.state.config.enableSabotageItems || it.category !== 'sabotage')
+    );
+    const members = this.state.players.filter((p) => p.teamId === teamId);
+    const notes: string[] = [];
+    for (const m of members) {
+      m.cash += TEAM_ULTIMATE_SUPPLY_CASH;
+      if (tacticPool.length > 0 && m.tacticCards.length < TACTIC_SLOT_LIMIT) {
+        const gift = tacticPool[Math.floor(this.rng() * tacticPool.length)];
+        m.tacticCards.push({
+          instanceId: randomUUID(),
+          itemId: gift.id,
+          durability: gift.maxDurability,
+          maxDurability: gift.maxDurability,
+          acquiredRound: this.state.round,
+        });
+        notes.push(`${m.name}+${gift.emoji}${gift.name}`);
+      } else {
+        m.cash += 100;
+        notes.push(`${m.name}卡满折现+100金`);
+      }
+    }
+
+    this.emitEventCard(player, {
+      kind: 'team_ultimate',
+      heroEmoji: '💰',
+      title: `合体技 · 公会补给空投！`,
+      subtitle: `${teamMeta.emoji} ${teamMeta.name} 全员获得豪华远征空投`,
+      badgeText: '双人合体技',
+      chips: [
+        { label: `全队各 +${TEAM_ULTIMATE_SUPPLY_CASH} 金`, tone: 'gold' },
+        { label: notes.join(' / '), tone: 'good' },
+      ],
+    });
+    this.pushLog(
+      'good',
+      `💰 ${player.avatar} ${player.name} 释放合体技【公会补给空投】，全队各获 ${TEAM_ULTIMATE_SUPPLY_CASH} 金（${notes.join('，')}）！`
+    );
+    this.emitBroadcast('success', `${teamMeta.emoji} 公会补给空投！`, `${teamMeta.shortName}全员收获 +${TEAM_ULTIMATE_SUPPLY_CASH} 金与战术卡`);
     return { ok: true };
   }
 
@@ -1775,11 +2384,11 @@ export class GameEngine {
     this.advanceTurn();
   }
 
-  /** 处理意外危机四选一博弈（防具化解 / 搏命赌骰 / 破财买命 / 认栽承受） */
+  /** 处理意外危机四选一博弈（防具化解 / 队友近距借装 / 搏命赌骰 / 破财买命 / 认栽承受） */
   private handleResolveHazard(
     playerId: string,
     useInstanceId: string | null,
-    explicitMode?: 'item' | 'gamble' | 'bribe' | 'accept'
+    explicitMode?: 'item' | 'ally_assist' | 'gamble' | 'bribe' | 'accept'
   ): EngineResult {
     if (
       this.state.phase !== 'HAZARD_DECISION' ||
@@ -1826,6 +2435,7 @@ export class GameEngine {
       this.state.pendingAction = null;
       this.consumeItemAt(player, idx, durabilityCost);
       player.stats.hazardsCountered += 1;
+      this.addTeamBond(player.teamId, TEAM_BOND_GAIN_HAZARD_COUNTER, '化解危机');
       const baseBonus = isRiskBranch
         ? Math.round(hz.successBonusCash * RISK_BRANCH_BONUS_MULTIPLIER)
         : hz.successBonusCash;
@@ -1845,8 +2455,18 @@ export class GameEngine {
       }
       let stepNote = '';
       if (hz.successBonusSteps && hz.successBonusSteps > 0) {
-        const nextIdx = this.advanceStepsOnBoard(player.position, hz.successBonusSteps);
+        const prevPos = player.position;
+        const nextIdx = this.advanceStepsOnBoard(prevPos, hz.successBonusSteps);
         player.position = nextIdx;
+        if (nextIdx !== prevPos) {
+          this.emitFlight(
+            'shortcut_up',
+            player.id,
+            prevPos,
+            nextIdx,
+            `⚡ 化险前冲 +${hz.successBonusSteps} 格`
+          );
+        }
         stepNote = `并顺势前冲 ${hz.successBonusSteps} 格！`;
         chips.push({ label: `前冲 +${hz.successBonusSteps} 格`, tone: 'good' });
       }
@@ -1875,7 +2495,101 @@ export class GameEngine {
       );
 
       if (player.position === this.state.finishIndex) {
-        this.declareWinner(player, `化解【${hz.title}】并借势冲过终点！`);
+        this.handlePlayerReachFinish(player, `化解【${hz.title}】并借势冲过终点！`);
+        return { ok: true };
+      }
+
+      this.advanceTurn();
+      return { ok: true };
+    }
+
+    // 1.5 双人组队：近距借用队友防具联防援护（6 格以内）
+    if (mode === 'ally_assist') {
+      if (!this.isTeamMode()) {
+        return { ok: false, error: '仅双人组队模式支持队友借装援护' };
+      }
+      const teammate = this.getTeammate(player);
+      if (!teammate || teammate.finishedAtFinish) {
+        return { ok: false, error: '当前没有可援护的场上队友' };
+      }
+      const distance = Math.abs(
+        this.getProgressRank(player.position) - this.getProgressRank(teammate.position)
+      );
+      if (distance > TEAM_ASSIST_MAX_DISTANCE) {
+        return {
+          ok: false,
+          error: `队友 ${teammate.name} 距离你 ${distance} 格，超出 ${TEAM_ASSIST_MAX_DISTANCE} 格援护范围！`,
+        };
+      }
+      if (!useInstanceId) return { ok: false, error: '请选择要借用的队友防具' };
+      const idx = teammate.inventory.findIndex((it) => it.instanceId === useInstanceId);
+      if (idx === -1) return { ok: false, error: '队友行囊中找不到该防具' };
+      const owned = teammate.inventory[idx];
+      const def = SHOP_ITEM_MAP[owned.itemId];
+      const canCounter =
+        def &&
+        (def.countersAnyHazard === true || (def.countersTags?.includes(hz.tag) ?? false));
+      if (!canCounter) {
+        return { ok: false, error: `队友的该道具无法应对【${HAZARD_TAG_META[hz.tag].name}】类危机` };
+      }
+
+      const durabilityCost = isRiskBranch ? RISK_BRANCH_DURABILITY_COST : 1;
+      this.state.pendingAction = null;
+      this.consumeItemAt(teammate, idx, durabilityCost);
+      player.stats.hazardsCountered += 1;
+
+      const baseBonus = isRiskBranch
+        ? Math.round(hz.successBonusCash * RISK_BRANCH_BONUS_MULTIPLIER)
+        : hz.successBonusCash;
+      const luckExtra = player.pushLuckActive ? PUSH_LUCK_BONUS_CASH : 0;
+      const totalBonus = baseBonus + luckExtra;
+      player.cash += totalBonus;
+      teammate.cash += TEAM_ASSIST_REWARD_CASH;
+      this.addTeamBond(player.teamId, TEAM_BOND_GAIN_ASSIST, '近距联防援护');
+
+      const chips: Array<{ label: string; tone: 'good' | 'bad' | 'neutral' | 'gold' }> = [
+        { label: `化解赏金 +${totalBonus}金`, tone: 'gold' },
+        { label: `${teammate.name} 援护 +${TEAM_ASSIST_REWARD_CASH}金`, tone: 'good' },
+        { label: `羁绊 +${TEAM_BOND_GAIN_ASSIST}`, tone: 'gold' },
+      ];
+      if (hz.successBonusSteps && hz.successBonusSteps > 0) {
+        const prevPos = player.position;
+        const nextIdx = this.advanceStepsOnBoard(prevPos, hz.successBonusSteps);
+        player.position = nextIdx;
+        if (nextIdx !== prevPos) {
+          this.emitFlight(
+            'shortcut_up',
+            player.id,
+            prevPos,
+            nextIdx,
+            `🤝 联防前冲 +${hz.successBonusSteps} 格`
+          );
+        }
+        chips.push({ label: `前冲 +${hz.successBonusSteps} 格`, tone: 'good' });
+      }
+
+      this.emitEventCard(player, {
+        kind: 'ally_assist',
+        heroEmoji: '🤝',
+        title: `队友联防借装化解【${hz.title}】！`,
+        subtitle: `${teammate.name} 在 ${distance} 格内火线借出【${def.name}】`,
+        badgeText: '双人联防',
+        itemEmoji: def.emoji,
+        itemName: def.name,
+        chips,
+      });
+      this.pushLog(
+        'good',
+        `🤝 ${teammate.avatar} ${teammate.name} 隔空借出【${def.emoji} ${def.name}】助 ${player.name} 化解【${hz.title}】，队友获 ${TEAM_ASSIST_REWARD_CASH} 金援护赏金（羁绊 +${TEAM_BOND_GAIN_ASSIST}）！`
+      );
+      this.emitBroadcast(
+        'success',
+        '🤝 双人危机联防！',
+        `${teammate.name} 火线借装助 ${player.name} 破除 ${hz.title}`
+      );
+
+      if (player.position === this.state.finishIndex) {
+        this.handlePlayerReachFinish(player, `队友联防化解【${hz.title}】并借势冲过终点！`);
         return { ok: true };
       }
 
@@ -1895,8 +2609,12 @@ export class GameEngine {
         const luckExtra = player.pushLuckActive ? PUSH_LUCK_BONUS_CASH : 0;
         const rewardCash = hz.successBonusCash * 2 + luckExtra;
         player.cash += rewardCash;
-        const nextIdx = this.advanceStepsOnBoard(player.position, 1);
+        const prevPos = player.position;
+        const nextIdx = this.advanceStepsOnBoard(prevPos, 1);
         player.position = nextIdx;
+        if (nextIdx !== prevPos) {
+          this.emitFlight('shortcut_up', player.id, prevPos, nextIdx, '🎲 搏命前冲 +1 格');
+        }
 
         this.emitEventCard(player, {
           kind: 'gamble_win',
@@ -1916,7 +2634,7 @@ export class GameEngine {
         this.emitBroadcast('success', '搏命赌骰大胜！', `${player.name} 掷出 ${roll} 点硬闯过关 (+${rewardCash}金)`);
 
         if (player.position === this.state.finishIndex) {
-          this.declareWinner(player, `搏命掷出 ${roll} 点绝杀冲过终点！`);
+          this.handlePlayerReachFinish(player, `搏命掷出 ${roll} 点绝杀冲过终点！`);
           return { ok: true };
         }
         this.advanceTurn();
@@ -2223,7 +2941,7 @@ export class GameEngine {
         this.emitFlight('shortcut_up', player.id, nodeIndex, to, `${ev.emoji} 顺风前进 +${ev.value}`);
         this.pushLog('good', `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，推进至第 ${to} 格！`);
         if (to === finishIndex) {
-          this.declareWinner(player, `借助奇遇【${ev.title}】顺风冲线！`);
+          this.handlePlayerReachFinish(player, `借助奇遇【${ev.title}】顺风冲线！`);
           return;
         }
         if (this.state.config.chainTrigger && chainDepth < MAX_CHAIN_DEPTH) {
@@ -2308,34 +3026,89 @@ export class GameEngine {
         break;
       }
       case 'swap_with_leader': {
-        const sorted = [...this.state.players].sort(
-          (a, b) => this.getProgressRank(b.position) - this.getProgressRank(a.position)
+        const enemyLeaders = this.state.players
+          .filter(
+            (p) =>
+              p.id !== player.id &&
+              !p.finishedAtFinish &&
+              p.position !== finishIndex &&
+              !this.areTeammates(player, p) &&
+              this.getProgressRank(p.position) > this.getProgressRank(player.position)
+          )
+          .sort((a, b) => this.getProgressRank(b.position) - this.getProgressRank(a.position));
+        const swappableLeader = enemyLeaders.find(
+          (p) => finishIndex - this.getProgressRank(p.position) > SWAP_FINISH_SAFE_ZONE
         );
-        const leader = sorted[0];
-        if (
-          leader &&
-          leader.id !== player.id &&
-          this.getProgressRank(leader.position) > this.getProgressRank(player.position)
-        ) {
+        if (swappableLeader) {
           const myOld = player.position;
-          const leaderOld = leader.position;
+          const leaderOld = swappableLeader.position;
           player.position = leaderOld;
-          leader.position = myOld;
+          swappableLeader.position = myOld;
           this.emitFlight(
             'swap',
             player.id,
             myOld,
             leaderOld,
             `🌌 星辰移位 ${myOld}⇄${leaderOld}`,
-            { id: leader.id, fromIndex: leaderOld, toIndex: myOld }
+            { id: swappableLeader.id, fromIndex: leaderOld, toIndex: myOld }
           );
           this.pushLog(
             'sabotage',
-            `${player.avatar} ${player.name} 触发【🌌 星辰移位奇迹】，与第一名 ${leader.name} 互换位置！`
+            `${player.avatar} ${player.name} 触发【🌌 星辰移位奇迹】，与领先对手 ${swappableLeader.name} 互换位置！`
           );
         } else {
-          player.cash += 200;
-          this.pushLog('good', `${player.avatar} ${player.name} 已是领跑者，星阵额外赐福 200 金币！`);
+          const anyAheadEnemy = this.state.players
+            .filter(
+              (p) =>
+                p.id !== player.id &&
+                !this.areTeammates(player, p) &&
+                this.getProgressRank(p.position) > this.getProgressRank(player.position)
+            )
+            .sort((a, b) => this.getProgressRank(b.position) - this.getProgressRank(a.position))[0];
+          if (anyAheadEnemy) {
+            const myOld = player.position;
+            const myRank = this.getProgressRank(myOld);
+            const maxSafeRank = Math.max(myRank, finishIndex - SWAP_FINISH_SAFE_ZONE - 1);
+            const chaseSteps = Math.min(FATE_STAR_CHASE_STEPS, Math.max(0, maxSafeRank - myRank));
+            if (chaseSteps > 0) {
+              let to = this.advanceStepsOnBoard(myOld, chaseSteps);
+              if (to >= finishIndex) {
+                to = Math.max(myOld, finishIndex - 1);
+              }
+              if (to !== myOld) {
+                player.position = to;
+                this.emitFlight(
+                  'shortcut_up',
+                  player.id,
+                  myOld,
+                  to,
+                  `🌌 星光追赶 +${chaseSteps} 格`
+                );
+                this.pushLog(
+                  'good',
+                  `${player.avatar} ${player.name} 触发【🌌 星辰移位奇迹】，因领先对手受终点保护，改为星光前冲追赶至第 ${to} 格！`
+                );
+              } else {
+                player.cash += 200;
+                this.pushLog(
+                  'good',
+                  `${player.avatar} ${player.name} 触发【🌌 星辰移位奇迹】，星阵赐福 200 金币！`
+                );
+              }
+            } else {
+              player.cash += 200;
+              this.pushLog(
+                'good',
+                `${player.avatar} ${player.name} 已临近终点保护区，星阵赐福 200 金币！`
+              );
+            }
+          } else {
+            player.cash += 200;
+            this.pushLog(
+              'good',
+              `${player.avatar} ${player.name} 已是领跑者，星阵额外赐福 200 金币！`
+            );
+          }
         }
         break;
       }
@@ -2391,24 +3164,142 @@ export class GameEngine {
     nextPlayer.activeRollBuffs = {};
     delete nextPlayer.pushLuckActive;
     delete nextPlayer.usedPushLuckThisTurn;
+
+    // 双人冲线模式下，已登顶玩家的回合进入「先驱守望援护」
+    if (this.isTeamMode() && nextPlayer.finishedAtFinish) {
+      const teammate = this.getTeammate(nextPlayer);
+      if (teammate && !teammate.finishedAtFinish) {
+        this.state.phase = 'PIONEER_ASSIST';
+        this.state.pendingAction = {
+          type: 'PIONEER_ASSIST',
+          playerId: nextPlayer.id,
+          teammateId: teammate.id,
+        };
+        this.refreshDeadline();
+        return;
+      }
+    }
+
     this.state.phase = 'TURN_ACTION';
     this.state.pendingAction = null;
     this.refreshDeadline();
   }
 
-  /** 宣布终点获胜者 */
+  /** 统一处理玩家抵达终点格逻辑（兼容混战 / 单人冲线 / 双人全员冲线先驱守望） */
+  private handlePlayerReachFinish(player: PlayerState, reason: string): void {
+    delete player.pushLuckActive;
+    delete player.usedPushLuckThisTurn;
+    delete player.activeRollBuffs.glideSkip;
+
+    if (!this.isTeamMode() || !player.teamId) {
+      this.declareWinner(player, reason);
+      return;
+    }
+
+    if (this.state.config.teamWinRule === 'first_finish') {
+      player.finishedAtFinish = true;
+      player.position = this.state.finishIndex;
+      this.declareTeamWinner(player.teamId, player, `${player.name}${reason}`);
+      return;
+    }
+
+    player.finishedAtFinish = true;
+    player.position = this.state.finishIndex;
+    const teammate = this.getTeammate(player);
+    if (!teammate || teammate.finishedAtFinish) {
+      this.declareTeamWinner(player.teamId, player, '双人全员成功会师星陨荣耀终点！');
+      return;
+    }
+
+    const teamMeta = TEAM_META[player.teamId];
+    this.addTeamBond(player.teamId, TEAM_BOND_GAIN_FINISH_FIRST, '队友率先登顶');
+    this.emitEventCard(player, {
+      kind: 'ally_assist',
+      heroEmoji: '👑',
+      title: `先驱率先登顶！进入守望援护`,
+      subtitle: `${player.name} 已率先抵达终点，接下来每回合将远程援护队友 ${teammate.name} 冲刺！`,
+      badgeText: `${teamMeta.emoji} ${teamMeta.shortName}`,
+      chips: [
+        { label: `羁绊 +${TEAM_BOND_GAIN_FINISH_FIRST}`, tone: 'gold' },
+        { label: `待队友 ${teammate.name} 会师`, tone: 'good' },
+      ],
+    });
+    this.pushLog(
+      'system',
+      `👑 ${player.avatar} ${player.name} 率先抵达终点，开启【先驱守望】全力协助队友 ${teammate.name} 冲线！`
+    );
+    this.emitBroadcast(
+      'info',
+      `${teamMeta.emoji} ${player.name} 率先登顶！`,
+      `进入先驱守望模式，等待与 ${teammate.name} 双人会师`
+    );
+    this.advanceTurn();
+  }
+
+  /** 宣布混战终点获胜者 */
   private declareWinner(winner: PlayerState, reason: string): void {
     this.state.phase = 'GAME_OVER';
     this.state.pendingAction = null;
     this.state.winnerId = winner.id;
+    this.state.winnerTeamId = null;
     this.state.winReason = reason;
     this.state.turnDeadlineAt = null;
     this.pushLog('system', `🏆 ${winner.avatar} ${winner.name} 赢得本局胜利！${reason}`);
     this.emitBroadcast('victory', `🏆 ${winner.name} 夺冠！`, reason);
   }
 
-  /** 达到限时总轮数上限时按进度 + 现金综合判定冠军 */
+  /** 宣布双人组队全队胜利 */
+  private declareTeamWinner(teamId: TeamId, leadPlayer: PlayerState, reason: string): void {
+    const teamMeta = TEAM_META[teamId];
+    const members = this.state.players.filter((p) => p.teamId === teamId);
+    const namesText = members.map((m) => m.name).join(' & ') || leadPlayer.name;
+    this.state.phase = 'GAME_OVER';
+    this.state.pendingAction = null;
+    this.state.winnerId = leadPlayer.id;
+    this.state.winnerTeamId = teamId;
+    this.state.winReason = reason;
+    this.state.turnDeadlineAt = null;
+    this.pushLog('system', `🏆 ${teamMeta.emoji} ${teamMeta.name}（${namesText}）赢得本局胜利！${reason}`);
+    this.emitBroadcast('victory', `🏆 ${teamMeta.emoji} ${teamMeta.shortName} 夺冠！`, `${namesText}：${reason}`);
+  }
+
+  /** 达到限时总轮数上限时按个人或团队进度 + 现金综合判定冠军 */
   private declareRoundLimitWinner(): void {
+    if (this.isTeamMode()) {
+      const grouped = new Map<TeamId, PlayerState[]>();
+      for (const p of this.state.players) {
+        if (!p.teamId) continue;
+        const arr = grouped.get(p.teamId) ?? [];
+        arr.push(p);
+        grouped.set(p.teamId, arr);
+      }
+      const teams = [...grouped.entries()].map(([teamId, members]) => {
+        const finishedCount = members.filter((m) => m.finishedAtFinish).length;
+        const sumProgress = members.reduce((s, m) => s + this.getProgressRank(m.position), 0);
+        const maxProgress = Math.max(...members.map((m) => this.getProgressRank(m.position)));
+        const sumCash = members.reduce((s, m) => s + m.cash, 0);
+        const sortedMembers = [...members].sort(
+          (a, b) => this.getProgressRank(b.position) - this.getProgressRank(a.position) || b.cash - a.cash
+        );
+        return { teamId, finishedCount, sumProgress, maxProgress, sumCash, lead: sortedMembers[0] };
+      });
+      teams.sort(
+        (a, b) =>
+          b.finishedCount - a.finishedCount ||
+          b.sumProgress - a.sumProgress ||
+          b.maxProgress - a.maxProgress ||
+          b.sumCash - a.sumCash
+      );
+      if (teams[0]) {
+        this.declareTeamWinner(
+          teams[0].teamId,
+          teams[0].lead,
+          `已达 ${this.state.config.maxRounds} 轮上限，${TEAM_META[teams[0].teamId].shortName}以团队领先优势夺冠！`
+        );
+        return;
+      }
+    }
+
     const ranked = [...this.state.players].sort((a, b) => {
       const ra = this.getProgressRank(a.position);
       const rb = this.getProgressRank(b.position);

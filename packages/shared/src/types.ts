@@ -248,10 +248,31 @@ export type SlideDensity = 'low' | 'medium' | 'high';
 /** AI 探险性格 */
 export type AIPersonality = 'steady' | 'gambler' | 'trickster';
 
+/** 队伍标识（红焰 / 蓝星 / 翠林 / 紫晶） */
+export type TeamId = 'red' | 'blue' | 'emerald' | 'violet';
+
+/** 玩法模式：个人混战 / 双人组队 2v2 */
+export type TeamMode = 'ffa' | 'team_2v2';
+
+/** 双人组队胜利条件 */
+export type TeamWinRule = 'both_finish' | 'first_finish';
+
+/** 双人合体技类型 */
+export type TeamUltimateKind = 'team_shield' | 'wind_pull' | 'supply_drop';
+
+/** 队伍羁绊能量与结界状态 */
+export interface TeamBondState {
+  energy: number;
+  shieldCount: number;
+  usedCount: number;
+}
+
 /** 房间与对局完整规则配置（全由 config 驱动） */
 export interface GameConfig {
-  /** 玩法模式预留字段（当前实现 'ffa' 个人混战，未来可扩展组队） */
-  teamMode: 'ffa';
+  /** 玩法模式：个人混战 / 双人组队 */
+  teamMode: TeamMode;
+  /** 双人组队胜利条件 */
+  teamWinRule: TeamWinRule;
   /** 初始启动资金 */
   startingCash: number;
   /** 被遣返原点时的东山再起补贴金 */
@@ -361,7 +382,9 @@ export type EventCardKind =
   | 'sabotage'
   | 'collision_kick'
   | 'collision_steal'
-  | 'push_luck';
+  | 'push_luck'
+  | 'ally_assist'
+  | 'team_ultimate';
 
 /** 3D 立体事件结果卡片数据 */
 export interface EventOutcomeCard {
@@ -405,6 +428,8 @@ export type GamePhase =
   | 'HAZARD_DECISION'    // 踩到意外格，选择防具/搏命赌骰/买命退格/认栽
   | 'SLIDE_DECISION'     // 踩到坠落滑梯且持有飞岩钩爪，等待选择是否勾住保命
   | 'PUSH_LUCK_DECISION' // 停在宝箱/营地安全格后，选择见好就收或贪心再掷一次
+  | 'ALLY_MEET_DECISION' // 与队友同格相逢，选择合力鼓舞或赠予装备
+  | 'PIONEER_ASSIST'     // 双人冲线模式下已登顶玩家回合：先驱守望援助队友
   | 'GAME_OVER';         // 分出胜负
 
 /** 等待玩家决策的交互上下文 */
@@ -435,6 +460,18 @@ export type PendingAction =
       nodeIndex: number;
       targetPlayerId: string;
       chainDepth: number;
+    }
+  | {
+      type: 'ALLY_MEET_DECISION';
+      playerId: string;
+      teammateId: string;
+      nodeIndex: number;
+      chainDepth: number;
+    }
+  | {
+      type: 'PIONEER_ASSIST';
+      playerId: string;
+      teammateId: string;
     }
   | {
       type: 'HAZARD_DECISION';
@@ -513,6 +550,12 @@ export interface PlayerState {
   skipTurns: number;
   /** 当前连线/在线状态 */
   connected: boolean;
+  /** 所属队伍（双人组队模式） */
+  teamId?: TeamId;
+  /** 是否已抵达终点进入先驱守望 */
+  finishedAtFinish?: boolean;
+  /** 单次商店内已向队友赠金次数 */
+  shopTransferCount?: number;
   stats: PlayerMatchStats;
 }
 
@@ -540,15 +583,22 @@ export interface GameState {
   pendingAction: PendingAction | null;
   /** 飞线、骰子、走步、3D结果卡、广播序列号，确保动画不重播 */
   lastFlight: FlightMoveEvent | null;
+  /** 同一次动作中连续产生的多段飞行队列（如滑翔伞接风洞、滑梯连锁），按 seq 升序 */
+  lastFlightBatch?: FlightMoveEvent[];
   lastDice: DiceRollEvent | null;
   lastWalk: StepWalkEvent | null;
   lastEventCard: EventOutcomeCard | null;
   lastBroadcast: BroadcastEvent | null;
   logs: GameLogEntry[];
   winnerId: string | null;
+  winnerTeamId?: TeamId | null;
   winReason: string | null;
+  /** 双人组队各队羁绊槽与结界状态 */
+  teamBonds?: Partial<Record<TeamId, TeamBondState>>;
   /** 终局结算的各玩家名次与积分奖励 */
   scoreRewards?: Record<string, { rank: number; scoreEarned: number }>;
+  /** 对局开局时间戳（毫秒） */
+  startedAt?: number;
   turnDeadlineAt: number | null;
   seqCounter: number;
 }
@@ -564,6 +614,8 @@ export interface RoomSlot {
   aiPersonality: AIPersonality;
   isHost: boolean;
   connected: boolean;
+  /** 双人组队所属队伍 */
+  teamId?: TeamId;
 }
 
 /** 房间完整状态 */
@@ -586,6 +638,7 @@ export interface PublicRoomSummary {
   status: RoomState['status'];
   boardLength: GameConfig['boardLength'];
   penaltyMode: PenaltyMode;
+  teamMode?: TeamMode;
 }
 
 /** 客户端发往服务端的游戏操作载荷 */
@@ -606,18 +659,25 @@ export type GameActionPayload =
   | {
       type: 'RESOLVE_HAZARD';
       useInstanceId: string | null;
-      mode?: 'item' | 'gamble' | 'bribe' | 'accept';
+      mode?: 'item' | 'ally_assist' | 'gamble' | 'bribe' | 'accept';
     }
   | { type: 'RESOLVE_SLIDE'; useHookInstanceId: string | null }
   | { type: 'RESOLVE_BRANCH'; takeRiskBranch: boolean }
   | { type: 'RESOLVE_COLLISION'; choice: 'kick' | 'steal' }
-  | { type: 'RESOLVE_PUSH_LUCK'; push: boolean };
+  | { type: 'RESOLVE_PUSH_LUCK'; push: boolean }
+  | { type: 'RESOLVE_ALLY_MEET'; choice: 'inspire' | 'give_item'; instanceId?: string }
+  | { type: 'RESOLVE_PIONEER_ASSIST'; choice: 'boost_roll' | 'grant_cash' | 'transfer_item'; instanceId?: string }
+  | { type: 'TEAM_TRANSFER_CASH' }
+  | { type: 'TEAM_ULTIMATE'; kind: TeamUltimateKind };
 
 /** 排行榜时间筛选范围 */
 export type LeaderboardPeriod = 'all' | 'today' | 'last7d' | 'thisMonth';
 
 /** 排行榜排序维度 */
 export type LeaderboardSortBy = 'score' | 'wins' | 'winRate' | 'avgScore' | 'games';
+
+/** 排行榜玩法模式筛选 */
+export type LeaderboardTeamModeFilter = 'all' | 'ffa' | 'team_2v2';
 
 /** 玩家累计积分与战绩统计 */
 export interface PlayerHistoryRecord {
@@ -640,6 +700,8 @@ export interface RecentMatchItem {
   roomId: string;
   roundCount: number;
   playerCount: number;
+  teamMode?: TeamMode;
+  teamId?: TeamId | null;
   winnerName: string | null;
   rank: number;
   scoreEarned: number;
@@ -647,7 +709,46 @@ export interface RecentMatchItem {
   cash: number;
   hazardsCountered: number;
   returnedCount: number;
+  startedAt?: number | null;
+  durationMs?: number | null;
+  boardLength?: number | null;
   finishedAt: number;
+}
+
+/** 单局详情中的参战玩家结算快照 */
+export interface MatchParticipantDetail {
+  name: string;
+  isAI: boolean;
+  teamId?: TeamId | null;
+  rank: number;
+  scoreEarned: number;
+  position: number;
+  cash: number;
+  hazardsCountered: number;
+  returnedCount: number;
+  slidesTaken?: number;
+  shortcutsTaken?: number;
+  itemsBought?: number;
+  sabotagesUsed?: number;
+  totalStepsMoved?: number;
+  avatarEmoji?: string | null;
+  avatarImage?: string | null;
+  color?: string | null;
+}
+
+/** 单局完整战报详情 */
+export interface MatchDetailRecord {
+  matchId: number;
+  roomId: string;
+  roundCount: number;
+  playerCount: number;
+  teamMode?: TeamMode;
+  boardLength?: number | null;
+  winnerName: string | null;
+  startedAt?: number | null;
+  durationMs?: number | null;
+  finishedAt: number;
+  participants: MatchParticipantDetail[];
 }
 
 /** 按客户端 IP 记住的玩家个人资料 */

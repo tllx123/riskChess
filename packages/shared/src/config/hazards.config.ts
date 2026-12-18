@@ -400,6 +400,7 @@ export const FATE_EVENTS: FateEventDef[] = [
     emoji: '🌌',
     effectKind: 'swap_with_leader',
     value: 1,
-    description: '时空星阵骤然翻转！若你不是第一名，将与当前领先者互换位置！',
+    description:
+      '时空星阵骤然翻转！与非冲刺区的领先对手互换位置；若领先者已进入终点保护区，则借星光顺势前冲追赶！',
   },
 ];

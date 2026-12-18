@@ -11,6 +11,17 @@ import {
   RISK_BRANCH_DURABILITY_COST,
   RISK_BRANCH_FORBID_BRIBE,
   SHOP_ITEM_MAP,
+  TACTIC_SLOT_LIMIT,
+  TEAM_ALLY_MEET_INSPIRE_CASH,
+  TEAM_ASSIST_MAX_DISTANCE,
+  TEAM_ASSIST_REWARD_CASH,
+  TEAM_BOND_GAIN_ALLY_MEET,
+  TEAM_BOND_GAIN_ASSIST,
+  TEAM_BOND_GAIN_PIONEER,
+  TEAM_META,
+  TEAM_PIONEER_CASH_GRANT,
+  TEAM_PIONEER_ROLL_MAX,
+  TEAM_PIONEER_ROLL_MIN,
   computeBribeRequirement,
   type GameState,
   type ItemDef,
@@ -23,9 +34,12 @@ import {
   Coins,
   Dices,
   Flame,
+  Gift,
   GitFork,
   ShieldCheck,
+  Sparkles,
   Swords,
+  Users,
 } from 'lucide-react';
 import { getDefenseCornerIcon, ItemDefenseBadges } from './ItemDefenseBadges';
 import { PlayerAvatar } from './PlayerAvatar';
@@ -35,12 +49,17 @@ interface HazardModalProps {
   me: PlayerState;
   onResolveHazard: (payload: {
     useInstanceId: string | null;
-    mode: 'item' | 'gamble' | 'bribe' | 'accept';
+    mode: 'item' | 'ally_assist' | 'gamble' | 'bribe' | 'accept';
   }) => void;
   onResolveSlide: (useHookInstanceId: string | null) => void;
   onResolveBranch: (takeRiskBranch: boolean) => void;
   onResolveCollision: (choice: 'kick' | 'steal') => void;
   onResolvePushLuck: (push: boolean) => void;
+  onResolveAllyMeet: (payload: { choice: 'inspire' | 'give_item'; instanceId?: string }) => void;
+  onResolvePioneerAssist: (payload: {
+    choice: 'boost_roll' | 'grant_cash' | 'transfer_item';
+    instanceId?: string;
+  }) => void;
 }
 
 export function HazardModal({
@@ -51,6 +70,8 @@ export function HazardModal({
   onResolveBranch,
   onResolveCollision,
   onResolvePushLuck,
+  onResolveAllyMeet,
+  onResolvePioneerAssist,
 }: HazardModalProps) {
   // 1. 危机四选一风险博弈弹窗
   if (game.phase === 'HAZARD_DECISION' && game.pendingAction?.type === 'HAZARD_DECISION') {
@@ -91,6 +112,26 @@ export function HazardModal({
     const dropItemDef = dropItem ? SHOP_ITEM_MAP[dropItem.itemId] : undefined;
     const hasDropItem = !bribeReq.requireDropItem || Boolean(dropItem);
     const canBribe = !bribeForbiddenInBranch && hasCashBribe && hasDropItem;
+
+    // 双人组队：计算队友近距援护资格（6 格以内且持有可用防具）
+    const isTeamMode = game.config.teamMode === 'team_2v2';
+    const teammate =
+      isTeamMode && me.teamId
+        ? game.players.find((p) => p.id !== me.id && p.teamId === me.teamId && !p.finishedAtFinish) ?? null
+        : null;
+    const myRank = game.nodes[me.position]?.progressRank ?? me.position;
+    const allyRank = teammate ? game.nodes[teammate.position]?.progressRank ?? teammate.position : 0;
+    const allyDistance = teammate ? Math.abs(myRank - allyRank) : Infinity;
+    const allyInRange = Boolean(teammate && allyDistance <= TEAM_ASSIST_MAX_DISTANCE);
+    const allyMatchingItems: Array<{ owned: OwnedItem; def: ItemDef }> = [];
+    if (teammate && allyInRange) {
+      for (const owned of teammate.inventory) {
+        const def = SHOP_ITEM_MAP[owned.itemId];
+        if (def && (def.countersAnyHazard || def.countersTags?.includes(hz.tag))) {
+          allyMatchingItems.push({ owned, def });
+        }
+      }
+    }
 
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/65 p-3 backdrop-blur-xs sm:p-4">
@@ -178,6 +219,52 @@ export function HazardModal({
             ) : (
               <div className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-800">
                 行囊缺少【{tagMeta.emoji} {tagMeta.name}】克制装备，请选择以下风险应对策略！
+              </div>
+            )}
+
+            {/* 1.5 双人组队近距借装联防援护 */}
+            {teammate && allyMatchingItems.length > 0 && (
+              <div className="space-y-1.5 rounded-xl border border-indigo-200 bg-indigo-50/75 p-2.5">
+                <div className="flex items-center justify-between gap-1.5 text-xs font-extrabold text-indigo-900">
+                  <span className="inline-flex items-center gap-1">
+                    <Users className="h-3.5 w-3.5 text-indigo-600" />
+                    🤝 呼叫队友【{teammate.name}】近距借装援护（距 {allyDistance} 格）
+                  </span>
+                  <span className="text-[10.5px] font-bold text-indigo-700">
+                    队友+{TEAM_ASSIST_REWARD_CASH}金 · 羁绊+{TEAM_BOND_GAIN_ASSIST}
+                  </span>
+                </div>
+                {allyMatchingItems.map(({ owned, def }) => (
+                  <button
+                    key={owned.instanceId}
+                    type="button"
+                    onClick={() =>
+                      onResolveHazard({ useInstanceId: owned.instanceId, mode: 'ally_assist' })
+                    }
+                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-indigo-300 bg-white px-3 py-2 text-left transition hover:bg-indigo-100/70"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="text-xl">{def.emoji}</span>
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-extrabold text-indigo-950">
+                          借用 {def.name}
+                        </div>
+                        <div className="text-[10.5px] text-indigo-700">
+                          队友耐久 {owned.durability}/{owned.maxDurability}（耗{' '}
+                          {isRiskBranch ? RISK_BRANCH_DURABILITY_COST : 1}）
+                        </div>
+                      </div>
+                    </div>
+                    <span className="shrink-0 rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-bold text-white">
+                      借装化解
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+            {teammate && !allyInRange && matchingItems.length === 0 && (
+              <div className="rounded-xl border border-stone-200 bg-stone-50 px-3 py-1.5 text-[11px] text-stone-500">
+                队友 {teammate.name} 距离你 {allyDistance} 格（需 ≤ {TEAM_ASSIST_MAX_DISTANCE} 格才可借装联防）
               </div>
             )}
 
@@ -555,6 +642,216 @@ export function HazardModal({
             >
               省下钩爪，直接顺滑梯飞落
             </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 6. 双人组队：同格双人集结弹窗
+  if (game.phase === 'ALLY_MEET_DECISION' && game.pendingAction?.type === 'ALLY_MEET_DECISION') {
+    const pending = game.pendingAction;
+    if (pending.playerId !== me.id) return null;
+    const teammate = game.players.find((p) => p.id === pending.teammateId);
+    if (!teammate) return null;
+
+    const myShareItems = [
+      ...me.inventory.map((it) => ({ owned: it, isTactic: false, def: SHOP_ITEM_MAP[it.itemId] })),
+      ...me.tacticCards.map((it) => ({ owned: it, isTactic: true, def: SHOP_ITEM_MAP[it.itemId] })),
+    ].filter((x) => Boolean(x.def));
+    const bagFull = teammate.inventory.length >= game.config.inventoryLimit;
+    const tacticFull = teammate.tacticCards.length >= TACTIC_SLOT_LIMIT;
+
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/65 p-4 backdrop-blur-xs">
+        <div className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-2xl border-2 border-indigo-400/60 bg-[#FFFDF8] shadow-2xl">
+          <div className="bg-gradient-to-r from-indigo-700 to-blue-600 px-5 py-4 text-white">
+            <div className="flex items-center gap-2 text-xs font-bold text-indigo-100">
+              <Users className="h-4 w-4" />
+              第 {pending.nodeIndex} 格双人会师
+            </div>
+            <h3 className="mt-1 text-lg font-extrabold">🤝 队友同格集结！</h3>
+            <p className="text-xs text-indigo-100">
+              你与队友 {teammate.name} 在秘境同格相逢，选择协作方式（羁绊 +{TEAM_BOND_GAIN_ALLY_MEET}）
+            </p>
+          </div>
+
+          <div className="space-y-3 p-4 sm:p-5">
+            <div className="flex items-center justify-center gap-3 rounded-xl bg-indigo-50/70 p-2.5 text-xs font-bold text-indigo-950">
+              <span className="inline-flex items-center gap-1.5">
+                <PlayerAvatar avatarEmoji={me.avatar} avatarImage={me.avatarImage} alt={me.name} className="h-8 w-8 border border-amber-300 bg-white" emojiClassName="text-base" />
+                {me.name}
+              </span>
+              <span className="text-indigo-500">🤝</span>
+              <span className="inline-flex items-center gap-1.5">
+                <PlayerAvatar avatarEmoji={teammate.avatar} avatarImage={teammate.avatarImage} alt={teammate.name} className="h-8 w-8 border border-indigo-300 bg-white" emojiClassName="text-base" />
+                {teammate.name}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onResolveAllyMeet({ choice: 'inspire' })}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border-2 border-amber-400 bg-amber-50 p-3 text-left transition hover:bg-amber-100"
+            >
+              <div>
+                <div className="flex items-center gap-1 text-sm font-black text-amber-950">
+                  <Sparkles className="h-4 w-4 text-amber-600" />
+                  ✨ 合力鼓舞
+                </div>
+                <div className="text-[11px] text-amber-800">
+                  你与队友各获 +{TEAM_ALLY_MEET_INSPIRE_CASH} 金币，羁绊 +{TEAM_BOND_GAIN_ALLY_MEET}
+                </div>
+              </div>
+              <span className="shrink-0 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white">
+                各领{TEAM_ALLY_MEET_INSPIRE_CASH}金
+              </span>
+            </button>
+
+            <div className="space-y-1.5 rounded-xl border border-indigo-200 bg-white p-3">
+              <div className="flex items-center gap-1.5 text-xs font-extrabold text-indigo-900">
+                <Gift className="h-4 w-4 text-indigo-600" />
+                🎁 或赠送 1 件装备给队友（防具 {teammate.inventory.length}/{game.config.inventoryLimit} · 战术 {teammate.tacticCards.length}/{TACTIC_SLOT_LIMIT}）
+              </div>
+              {myShareItems.length === 0 ? (
+                <p className="py-2 text-center text-[11px] text-stone-400">当前身上没有可赠送的装备</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {myShareItems.map(({ owned, isTactic, def }) => {
+                    const targetFull = isTactic ? tacticFull : bagFull;
+                    return (
+                      <button
+                        key={owned.instanceId}
+                        type="button"
+                        disabled={targetFull}
+                        onClick={() =>
+                          onResolveAllyMeet({ choice: 'give_item', instanceId: owned.instanceId })
+                        }
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition ${
+                          targetFull
+                            ? 'cursor-not-allowed border-stone-200 bg-stone-50 opacity-50'
+                            : 'cursor-pointer border-indigo-200 bg-indigo-50/50 hover:bg-indigo-100'
+                        }`}
+                      >
+                        <span className="truncate font-bold text-stone-800">
+                          {def!.emoji} {def!.name}（耐久 {owned.durability}/{owned.maxDurability}）
+                        </span>
+                        <span className="shrink-0 rounded bg-indigo-600 px-2 py-0.5 text-[11px] font-bold text-white">
+                          {targetFull ? '队友槽满' : '赠送'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 7. 双人组队：先驱守望援护弹窗
+  if (game.phase === 'PIONEER_ASSIST' && game.pendingAction?.type === 'PIONEER_ASSIST') {
+    const pending = game.pendingAction;
+    if (pending.playerId !== me.id) return null;
+    const teammate = game.players.find((p) => p.id === pending.teammateId);
+    if (!teammate) return null;
+
+    const teamMeta = me.teamId ? TEAM_META[me.teamId] : null;
+    const allyRank = game.nodes[teammate.position]?.progressRank ?? teammate.position;
+    const myShareItems = [
+      ...me.inventory.map((it) => ({ owned: it, isTactic: false, def: SHOP_ITEM_MAP[it.itemId] })),
+      ...me.tacticCards.map((it) => ({ owned: it, isTactic: true, def: SHOP_ITEM_MAP[it.itemId] })),
+    ].filter((x) => Boolean(x.def));
+    const bagFull = teammate.inventory.length >= game.config.inventoryLimit;
+    const tacticFull = teammate.tacticCards.length >= TACTIC_SLOT_LIMIT;
+
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/65 p-4 backdrop-blur-xs">
+        <div className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-2xl border-2 border-amber-400/70 bg-[#FFFDF8] shadow-2xl">
+          <div className="bg-gradient-to-r from-amber-600 via-orange-600 to-indigo-700 px-5 py-4 text-white">
+            <div className="text-xs font-bold text-amber-100">
+              {teamMeta ? `${teamMeta.emoji} ${teamMeta.name}` : '🤝 双人协战'} · 已登顶守望回合
+            </div>
+            <h3 className="mt-1 text-lg font-extrabold">👑 先驱守望援护</h3>
+            <p className="text-xs text-amber-50">
+              队友 {teammate.name} 当前进度 {allyRank}/{game.finishIndex} 格 · {teammate.cash} 金币，选择援护行动（羁绊 +{TEAM_BOND_GAIN_PIONEER}）
+            </p>
+          </div>
+
+          <div className="space-y-3 p-4 sm:p-5">
+            <button
+              type="button"
+              onClick={() => onResolvePioneerAssist({ choice: 'boost_roll' })}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border-2 border-emerald-400 bg-emerald-50 p-3 text-left transition hover:bg-emerald-100"
+            >
+              <div>
+                <div className="text-sm font-black text-emerald-950">
+                  🎲 掷先驱助推骰（{TEAM_PIONEER_ROLL_MIN}~{TEAM_PIONEER_ROLL_MAX} 步）
+                </div>
+                <div className="text-[11px] text-emerald-800">
+                  远程推动队友 {teammate.name} 立即前进并结算落地格
+                </div>
+              </div>
+              <span className="shrink-0 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white">
+                立即助推
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onResolvePioneerAssist({ choice: 'grant_cash' })}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border-2 border-amber-400 bg-amber-50 p-3 text-left transition hover:bg-amber-100"
+            >
+              <div>
+                <div className="text-sm font-black text-amber-950">
+                  💰 先驱空投 +{TEAM_PIONEER_CASH_GRANT} 金币
+                </div>
+                <div className="text-[11px] text-amber-800">
+                  为队友 {teammate.name} 补充买防具与应对危机的军费
+                </div>
+              </div>
+              <span className="shrink-0 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-bold text-white">
+                空投军费
+              </span>
+            </button>
+
+            {myShareItems.length > 0 && (
+              <div className="space-y-1.5 rounded-xl border border-indigo-200 bg-white p-3">
+                <div className="text-xs font-extrabold text-indigo-900">
+                  🎁 远程传送 1 件富余装备给队友：
+                </div>
+                {myShareItems.map(({ owned, isTactic, def }) => {
+                  const targetFull = isTactic ? tacticFull : bagFull;
+                  return (
+                    <button
+                      key={owned.instanceId}
+                      type="button"
+                      disabled={targetFull}
+                      onClick={() =>
+                        onResolvePioneerAssist({
+                          choice: 'transfer_item',
+                          instanceId: owned.instanceId,
+                        })
+                      }
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition ${
+                        targetFull
+                          ? 'cursor-not-allowed border-stone-200 bg-stone-50 opacity-50'
+                          : 'cursor-pointer border-indigo-200 bg-indigo-50/50 hover:bg-indigo-100'
+                      }`}
+                    >
+                      <span className="truncate font-bold text-stone-800">
+                        {def!.emoji} {def!.name}（耐久 {owned.durability}/{owned.maxDurability}）
+                      </span>
+                      <span className="shrink-0 rounded bg-indigo-600 px-2 py-0.5 text-[11px] font-bold text-white">
+                        {targetFull ? '队友槽满' : '传送'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       </div>

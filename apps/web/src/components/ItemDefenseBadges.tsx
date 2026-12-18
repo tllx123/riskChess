@@ -83,15 +83,14 @@ export function ItemDefenseBadges({
           return (
             <span
               key={tag}
-              className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${meta.pillClass}`}
+              className={`inline-flex flex-wrap items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-bold ${meta.pillClass}`}
             >
-              <span>🛡️防</span>
-              <span>
-                {meta.emoji}
+              <span className="whitespace-nowrap">
+                🛡️防 {meta.emoji}
                 {meta.name}
               </span>
               {events.length > 0 && (
-                <span className="inline-flex items-center gap-0.5 rounded bg-white/75 px-1 py-0.2 text-[10px] leading-none">
+                <span className="inline-flex flex-wrap items-center gap-0.5 rounded bg-white/75 px-1 py-0.5 text-[10px] leading-none">
                   {events.map((ev) => (
                     <span key={ev.emoji} title={ev.title}>
                       {ev.emoji}
@@ -104,31 +103,31 @@ export function ItemDefenseBadges({
         })}
 
         {hasAnyHazard && (
-          <span className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+          <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
             <span>🛡️防 全危机</span>
           </span>
         )}
 
         {item.passiveKind === 'prevent_slide' && (
-          <span className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
+          <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-rose-300 bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-800">
             <span>🛡️防 🛝滑梯</span>
           </span>
         )}
 
         {item.passiveKind === 'prevent_return_start' && (
-          <span className="inline-flex items-center gap-1 rounded-md border border-violet-300 bg-violet-100 px-1.5 py-0.5 text-[10px] font-bold text-violet-900">
+          <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-violet-300 bg-violet-100 px-1.5 py-0.5 text-[10px] font-bold text-violet-900">
             <span>🛡️防 ↩️回原点</span>
           </span>
         )}
 
         {item.passiveKind === 'insurance_payout' && (
-          <span className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+          <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
             <span>💰 ↩️/🛝赔{item.payoutAmount ?? 480}</span>
           </span>
         )}
 
         {item.passiveKind === 'block_sabotage' && (
-          <span className="inline-flex items-center gap-1 rounded-md border border-fuchsia-300 bg-fuchsia-100 px-1.5 py-0.5 text-[10px] font-bold text-fuchsia-900">
+          <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-fuchsia-300 bg-fuchsia-100 px-1.5 py-0.5 text-[10px] font-bold text-fuchsia-900">
             <span>🛡️挡 😈整蛊</span>
           </span>
         )}

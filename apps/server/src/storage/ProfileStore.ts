@@ -3,12 +3,19 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   getRankRewardScore,
+  getTeamRankRewardScore,
   type GameState,
   type LeaderboardPeriod,
   type LeaderboardSortBy,
+  type LeaderboardTeamModeFilter,
+  type MatchDetailRecord,
+  type MatchParticipantDetail,
   type PlayerHistoryRecord,
   type PlayerProfileInfo,
+  type PlayerState,
   type RecentMatchItem,
+  type TeamId,
+  type TeamMode,
 } from '@risk-chess/shared';
 
 const AVATAR_IMAGE_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i;
@@ -99,7 +106,11 @@ export class ProfileStore {
         room_id TEXT NOT NULL,
         round_count INTEGER NOT NULL,
         player_count INTEGER NOT NULL,
+        team_mode TEXT NOT NULL DEFAULT 'ffa',
         winner_name TEXT,
+        started_at INTEGER,
+        duration_ms INTEGER,
+        board_length INTEGER,
         finished_at INTEGER NOT NULL
       );
 
@@ -108,18 +119,50 @@ export class ProfileStore {
         match_id INTEGER NOT NULL,
         name TEXT NOT NULL,
         is_ai INTEGER NOT NULL DEFAULT 0,
+        team_id TEXT,
         rank INTEGER NOT NULL,
         score_earned INTEGER NOT NULL,
         position INTEGER NOT NULL,
         cash INTEGER NOT NULL,
         hazards_countered INTEGER NOT NULL DEFAULT 0,
-        returned_count INTEGER NOT NULL DEFAULT 0
+        returned_count INTEGER NOT NULL DEFAULT 0,
+        avatar_emoji TEXT,
+        avatar_image TEXT,
+        color TEXT,
+        slides_taken INTEGER NOT NULL DEFAULT 0,
+        shortcuts_taken INTEGER NOT NULL DEFAULT 0,
+        items_bought INTEGER NOT NULL DEFAULT 0,
+        sabotages_used INTEGER NOT NULL DEFAULT 0,
+        total_steps_moved INTEGER NOT NULL DEFAULT 0
       );
 
       CREATE INDEX IF NOT EXISTS idx_match_finished_at ON match_records(finished_at);
       CREATE INDEX IF NOT EXISTS idx_part_name ON match_participants(name);
       CREATE INDEX IF NOT EXISTS idx_part_match ON match_participants(match_id);
     `);
+
+    // 兼容旧版库自动补齐新增列
+    this.ensureColumn('match_records', 'team_mode', "TEXT NOT NULL DEFAULT 'ffa'");
+    this.ensureColumn('match_records', 'started_at', 'INTEGER');
+    this.ensureColumn('match_records', 'duration_ms', 'INTEGER');
+    this.ensureColumn('match_records', 'board_length', 'INTEGER');
+
+    this.ensureColumn('match_participants', 'team_id', 'TEXT');
+    this.ensureColumn('match_participants', 'avatar_emoji', 'TEXT');
+    this.ensureColumn('match_participants', 'avatar_image', 'TEXT');
+    this.ensureColumn('match_participants', 'color', 'TEXT');
+    this.ensureColumn('match_participants', 'slides_taken', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('match_participants', 'shortcuts_taken', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('match_participants', 'items_bought', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('match_participants', 'sabotages_used', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('match_participants', 'total_steps_moved', 'INTEGER NOT NULL DEFAULT 0');
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   public close(): void {
@@ -212,30 +255,110 @@ export class ProfileStore {
     roomId: string,
     game: GameState
   ): Record<string, { rank: number; scoreEarned: number }> {
-    const ranked = [...game.players].sort((a, b) => {
-      if (a.id === game.winnerId) return -1;
-      if (b.id === game.winnerId) return 1;
-      const ra = game.nodes[a.position]?.progressRank ?? a.position;
-      const rb = game.nodes[b.position]?.progressRank ?? b.position;
-      if (rb !== ra) return rb - ra;
-      return b.cash - a.cash;
-    });
-
+    const isTeamMode = game.config?.teamMode === 'team_2v2';
     const playerCount = game.players.length;
     const now = Date.now();
-    const winnerName = ranked[0]?.name ?? null;
+    const startedAt =
+      typeof game.startedAt === 'number' && Number.isFinite(game.startedAt) && game.startedAt > 0
+        ? game.startedAt
+        : game.logs[0]?.timestamp && game.logs[0].timestamp > 0
+          ? game.logs[0].timestamp
+          : now;
+    const durationMs = Math.max(0, now - startedAt);
+    const boardLength = game.config?.boardLength ?? null;
+    const teamMode: TeamMode = isTeamMode ? 'team_2v2' : 'ffa';
+
+    const getProg = (p: PlayerState) => game.nodes[p.position]?.progressRank ?? p.position;
+
+    let rankedEntries: Array<{ player: PlayerState; rank: number; scoreEarned: number }> = [];
+    let winnerName: string | null = null;
+
+    if (isTeamMode) {
+      const teamMap = new Map<TeamId, PlayerState[]>();
+      for (const p of game.players) {
+        const tid = (p.teamId ?? 'red') as TeamId;
+        const arr = teamMap.get(tid) ?? [];
+        arr.push(p);
+        teamMap.set(tid, arr);
+      }
+
+      const sortedTeams = [...teamMap.entries()]
+        .map(([teamId, members]) => {
+          const sortedMembers = [...members].sort((a, b) => {
+            if (Boolean(a.finishedAtFinish) !== Boolean(b.finishedAtFinish)) {
+              return a.finishedAtFinish ? -1 : 1;
+            }
+            const pb = getProg(b);
+            const pa = getProg(a);
+            if (pb !== pa) return pb - pa;
+            return b.cash - a.cash;
+          });
+          const isWinTeam = game.winnerTeamId ? teamId === game.winnerTeamId : sortedMembers.some((m) => m.id === game.winnerId);
+          const finishedCount = members.filter((m) => m.finishedAtFinish || m.position === game.finishIndex).length;
+          const sumProgress = members.reduce((s, m) => s + getProg(m), 0);
+          const maxProgress = Math.max(...members.map((m) => getProg(m)));
+          const sumCash = members.reduce((s, m) => s + m.cash, 0);
+          return { teamId, sortedMembers, isWinTeam, finishedCount, sumProgress, maxProgress, sumCash };
+        })
+        .sort(
+          (a, b) =>
+            (a.isWinTeam === b.isWinTeam ? 0 : a.isWinTeam ? -1 : 1) ||
+            b.finishedCount - a.finishedCount ||
+            b.sumProgress - a.sumProgress ||
+            b.maxProgress - a.maxProgress ||
+            b.sumCash - a.sumCash
+        );
+
+      const teamCount = sortedTeams.length;
+      sortedTeams.forEach((team, tIdx) => {
+        const teamRank = tIdx + 1;
+        const sharedScore = getTeamRankRewardScore(teamRank, teamCount);
+        for (const member of team.sortedMembers) {
+          rankedEntries.push({ player: member, rank: teamRank, scoreEarned: sharedScore });
+        }
+      });
+      winnerName = sortedTeams[0]?.sortedMembers.map((m) => m.name).join(' & ') ?? null;
+    } else {
+      const ranked = [...game.players].sort((a, b) => {
+        if (a.id === game.winnerId) return -1;
+        if (b.id === game.winnerId) return 1;
+        const ra = getProg(a);
+        const rb = getProg(b);
+        if (rb !== ra) return rb - ra;
+        return b.cash - a.cash;
+      });
+      rankedEntries = ranked.map((player, idx) => {
+        const rank = idx + 1;
+        return { player, rank, scoreEarned: getRankRewardScore(rank, playerCount) };
+      });
+      winnerName = ranked[0]?.name ?? null;
+    }
+
     const rewards: Record<string, { rank: number; scoreEarned: number }> = {};
 
     const insertMatch = this.db.prepare(
-      'INSERT INTO match_records (room_id, round_count, player_count, winner_name, finished_at) VALUES (?, ?, ?, ?, ?)'
+      `INSERT INTO match_records
+       (room_id, round_count, player_count, team_mode, winner_name, started_at, duration_ms, board_length, finished_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
-    const matchInfo = insertMatch.run(roomId, game.round, playerCount, winnerName, now);
+    const matchInfo = insertMatch.run(
+      roomId,
+      game.round,
+      playerCount,
+      teamMode,
+      winnerName,
+      startedAt,
+      durationMs,
+      boardLength,
+      now
+    );
     const matchId = Number(matchInfo.lastInsertRowid);
 
     const insertPart = this.db.prepare(
       `INSERT INTO match_participants
-       (match_id, name, is_ai, rank, score_earned, position, cash, hazards_countered, returned_count)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (match_id, name, is_ai, team_id, rank, score_earned, position, cash, hazards_countered, returned_count,
+        avatar_emoji, avatar_image, color, slides_taken, shortcuts_taken, items_bought, sabotages_used, total_steps_moved)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
     const upsertStat = this.db.prepare(
@@ -255,21 +378,28 @@ export class ProfileStore {
          updated_at = excluded.updated_at`
     );
 
-    ranked.forEach((p, idx) => {
-      const rank = idx + 1;
-      const scoreEarned = getRankRewardScore(rank, playerCount);
+    for (const { player: p, rank, scoreEarned } of rankedEntries) {
       rewards[p.id] = { rank, scoreEarned };
 
       insertPart.run(
         matchId,
         p.name,
         p.isAI ? 1 : 0,
+        isTeamMode ? p.teamId ?? null : null,
         rank,
         scoreEarned,
-        Math.round(game.nodes[p.position]?.progressRank ?? p.position),
+        Math.round(getProg(p)),
         p.cash,
         p.stats.hazardsCountered,
-        p.stats.returnedToStartCount
+        p.stats.returnedToStartCount,
+        p.avatar ?? null,
+        p.avatarImage ?? null,
+        p.color ?? null,
+        p.stats.slidesTaken ?? 0,
+        p.stats.shortcutsTaken ?? 0,
+        p.stats.itemsBought ?? 0,
+        p.stats.sabotagesUsed ?? 0,
+        p.stats.totalStepsMoved ?? 0
       );
 
       upsertStat.run(
@@ -284,34 +414,41 @@ export class ProfileStore {
         p.avatarImage ?? null,
         now
       );
-    });
+    }
 
     return rewards;
   }
 
-  /** 按时间范围与排序维度返回积分排行榜 */
+  /** 按时间范围、玩法模式与排序维度返回积分排行榜 */
   public getLeaderboard(options?: {
     period?: LeaderboardPeriod;
     sortBy?: LeaderboardSortBy;
+    teamMode?: LeaderboardTeamModeFilter;
     includeAI?: boolean;
     limit?: number;
   }): PlayerHistoryRecord[] {
     const period = options?.period ?? 'all';
     const sortBy = options?.sortBy ?? 'score';
+    const teamMode = options?.teamMode ?? 'all';
     const includeAI = options?.includeAI ?? false;
     const limit = Math.max(1, Math.min(100, options?.limit ?? 50));
 
     let rows: PlayerHistoryRecord[];
 
-    if (period === 'all') {
+    if (period === 'all' && teamMode === 'all') {
       const sql = includeAI
         ? 'SELECT * FROM player_stats'
         : 'SELECT * FROM player_stats WHERE is_ai = 0';
       const rawRows = this.db.prepare(sql).all() as unknown as PlayerStatRow[];
       rows = rawRows.map((r) => this.mapStatRow(r));
     } else {
-      const minTime = this.getPeriodStartMs(period);
+      const minTime = period === 'all' ? 0 : this.getPeriodStartMs(period);
       const aiFilter = includeAI ? '' : 'AND mp.is_ai = 0';
+      const modeFilter =
+        teamMode === 'all' ? '' : `AND COALESCE(mr.team_mode, 'ffa') = ?`;
+      const params: Array<number | string> = [minTime];
+      if (teamMode !== 'all') params.push(teamMode);
+
       const aggRows = this.db
         .prepare(
           `SELECT
@@ -329,10 +466,10 @@ export class ProfileStore {
            FROM match_participants mp
            JOIN match_records mr ON mp.match_id = mr.id
            LEFT JOIN player_stats ps ON ps.name = mp.name
-           WHERE mr.finished_at >= ? ${aiFilter}
+           WHERE mr.finished_at >= ? ${aiFilter} ${modeFilter}
            GROUP BY mp.name`
         )
-        .all(minTime) as unknown as PlayerStatRow[];
+        .all(...params) as unknown as PlayerStatRow[];
       rows = aggRows.map((r) => this.mapStatRow(r));
     }
 
@@ -376,8 +513,13 @@ export class ProfileStore {
            mr.room_id AS roomId,
            mr.round_count AS roundCount,
            mr.player_count AS playerCount,
+           COALESCE(mr.team_mode, 'ffa') AS teamMode,
            mr.winner_name AS winnerName,
+           mr.started_at AS startedAt,
+           mr.duration_ms AS durationMs,
+           mr.board_length AS boardLength,
            mr.finished_at AS finishedAt,
+           mp.team_id AS teamId,
            mp.rank AS rank,
            mp.score_earned AS scoreEarned,
            mp.position AS position,
@@ -392,6 +534,122 @@ export class ProfileStore {
       )
       .all(cleanName, limit) as unknown as RecentMatchItem[];
     return rows;
+  }
+
+  /** 查询单局完整详情（含全员名次与结算快照） */
+  public getMatchDetail(matchId: number): MatchDetailRecord | null {
+    if (!Number.isInteger(matchId) || matchId <= 0) return null;
+    const matchRow = this.db
+      .prepare(
+        `SELECT
+           id,
+           room_id,
+           round_count,
+           player_count,
+           COALESCE(team_mode, 'ffa') AS team_mode,
+           board_length,
+           winner_name,
+           started_at,
+           duration_ms,
+           finished_at
+         FROM match_records
+         WHERE id = ?`
+      )
+      .get(matchId) as
+      | {
+          id: number;
+          room_id: string;
+          round_count: number;
+          player_count: number;
+          team_mode: TeamMode;
+          board_length: number | null;
+          winner_name: string | null;
+          started_at: number | null;
+          duration_ms: number | null;
+          finished_at: number;
+        }
+      | undefined;
+
+    if (!matchRow) return null;
+
+    const partRows = this.db
+      .prepare(
+        `SELECT
+           mp.name AS name,
+           mp.is_ai AS isAi,
+           mp.team_id AS teamId,
+           mp.rank AS rank,
+           mp.score_earned AS scoreEarned,
+           mp.position AS position,
+           mp.cash AS cash,
+           mp.hazards_countered AS hazardsCountered,
+           mp.returned_count AS returnedCount,
+           mp.slides_taken AS slidesTaken,
+           mp.shortcuts_taken AS shortcutsTaken,
+           mp.items_bought AS itemsBought,
+           mp.sabotages_used AS sabotagesUsed,
+           mp.total_steps_moved AS totalStepsMoved,
+           COALESCE(mp.avatar_emoji, ps.avatar_emoji) AS avatarEmoji,
+           COALESCE(mp.avatar_image, ps.avatar_image) AS avatarImage,
+           mp.color AS color
+         FROM match_participants mp
+         LEFT JOIN player_stats ps ON ps.name = mp.name
+         WHERE mp.match_id = ?
+         ORDER BY mp.rank ASC, mp.id ASC`
+      )
+      .all(matchId) as Array<{
+      name: string;
+      isAi: number;
+      teamId: TeamId | null;
+      rank: number;
+      scoreEarned: number;
+      position: number;
+      cash: number;
+      hazardsCountered: number;
+      returnedCount: number;
+      slidesTaken: number;
+      shortcutsTaken: number;
+      itemsBought: number;
+      sabotagesUsed: number;
+      totalStepsMoved: number;
+      avatarEmoji: string | null;
+      avatarImage: string | null;
+      color: string | null;
+    }>;
+
+    const participants: MatchParticipantDetail[] = partRows.map((p) => ({
+      name: p.name,
+      isAI: Boolean(p.isAi),
+      teamId: p.teamId ?? null,
+      rank: Number(p.rank),
+      scoreEarned: Number(p.scoreEarned),
+      position: Number(p.position),
+      cash: Number(p.cash),
+      hazardsCountered: Number(p.hazardsCountered ?? 0),
+      returnedCount: Number(p.returnedCount ?? 0),
+      slidesTaken: Number(p.slidesTaken ?? 0),
+      shortcutsTaken: Number(p.shortcutsTaken ?? 0),
+      itemsBought: Number(p.itemsBought ?? 0),
+      sabotagesUsed: Number(p.sabotagesUsed ?? 0),
+      totalStepsMoved: Number(p.totalStepsMoved ?? 0),
+      avatarEmoji: p.avatarEmoji ?? null,
+      avatarImage: p.avatarImage ?? null,
+      color: p.color ?? null,
+    }));
+
+    return {
+      matchId: Number(matchRow.id),
+      roomId: matchRow.room_id,
+      roundCount: Number(matchRow.round_count),
+      playerCount: Number(matchRow.player_count),
+      teamMode: matchRow.team_mode ?? 'ffa',
+      boardLength: matchRow.board_length ?? null,
+      winnerName: matchRow.winner_name ?? null,
+      startedAt: matchRow.started_at ?? null,
+      durationMs: matchRow.duration_ms ?? null,
+      finishedAt: Number(matchRow.finished_at),
+      participants,
+    };
   }
 
   private getPeriodStartMs(period: Exclude<LeaderboardPeriod, 'all'>): number {

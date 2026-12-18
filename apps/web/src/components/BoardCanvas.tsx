@@ -6,6 +6,7 @@ import {
   FLIGHT_STYLE_CONFIG,
   HAZARD_EVENT_MAP,
   HAZARD_TAG_META,
+  TEAM_META,
   type BoardSlide,
   type GameState,
   type MapNode,
@@ -47,6 +48,7 @@ interface BoardCanvasProps {
   flightFocusIndex?: number | null;
   selectingTileMode?: boolean;
   onSelectTile?: (nodeIndex: number) => void;
+  onFlightComplete?: (seq: number) => void;
 }
 
 /** 渲染单个棋盘格的图标、配色与 3D 实体厚边颜色 */
@@ -299,6 +301,7 @@ export function BoardCanvas({
   flightFocusIndex = null,
   selectingTileMode = false,
   onSelectTile,
+  onFlightComplete,
 }: BoardCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const boardLayerRef = useRef<HTMLDivElement | null>(null);
@@ -1290,6 +1293,10 @@ export function BoardCanvas({
             const isWalkingThis = walkingPlayerId === player.id;
             const isFocus = focusPlayer?.id === player.id;
             const slideMs = isWalkingThis ? Math.max(180, Math.round(stepDurationMs * 0.72)) : 360;
+            const teamMeta =
+              game.config.teamMode === 'team_2v2' && player.teamId
+                ? TEAM_META[player.teamId]
+                : null;
 
             return (
               <div
@@ -1351,7 +1358,10 @@ export function BoardCanvas({
                     className={`relative flex h-13 w-13 items-center justify-center rounded-full border-3 border-white p-0.5 shadow-xl ${
                       isFocus ? 'ring-4 ring-amber-400/95' : ''
                     } ${isWalkingThis ? 'animate-piece-step-jump' : ''}`}
-                    style={{ backgroundColor: player.color }}
+                    style={{
+                      backgroundColor: player.color,
+                      boxShadow: teamMeta ? `0 0 0 3px ${teamMeta.color}, 0 10px 20px rgba(0,0,0,0.35)` : undefined,
+                    }}
                   >
                     <PlayerAvatar
                       avatarEmoji={player.avatar}
@@ -1360,11 +1370,29 @@ export function BoardCanvas({
                       className="h-full w-full"
                       emojiClassName="text-2xl"
                     />
+                    {teamMeta && (
+                      <span
+                        title={teamMeta.name}
+                        className="absolute -bottom-1 -left-1 flex h-5 w-5 items-center justify-center rounded-full border border-white text-[11px] leading-none shadow"
+                        style={{ backgroundColor: teamMeta.color }}
+                      >
+                        {teamMeta.emoji}
+                      </span>
+                    )}
+                    {player.finishedAtFinish && (
+                      <span
+                        title="已登顶先驱守望"
+                        className="absolute -top-1.5 -left-1.5 text-sm drop-shadow"
+                      >
+                        👑
+                      </span>
+                    )}
                     {player.debuffs.slowCap && (
                       <span className="absolute -right-1.5 -top-1.5 text-sm">🕸️</span>
                     )}
                   </div>
-                  <div className="mt-0.5 max-w-24 truncate rounded bg-stone-900/90 px-1.5 py-0.5 text-center text-[11px] font-bold text-white shadow">
+                  <div className="mt-0.5 max-w-26 truncate rounded bg-stone-900/90 px-1.5 py-0.5 text-center text-[11px] font-bold text-white shadow">
+                    {teamMeta ? `${teamMeta.emoji} ` : ''}
                     {player.name}
                   </div>
                 </div>
@@ -1373,14 +1401,18 @@ export function BoardCanvas({
           })}
 
           {/* 3D 弧线飞行动画层 */}
-          <FlightEffectsLayer
-            flight={activeFlight}
-            nodes={nodes}
-            players={game.players}
-            is3D={is3D}
-            tiltDeg={tiltDeg}
-            yawDeg={yawDeg}
-          />
+          {activeFlight && (
+            <FlightEffectsLayer
+              key={activeFlight.seq}
+              flight={activeFlight}
+              nodes={nodes}
+              players={game.players}
+              is3D={is3D}
+              tiltDeg={tiltDeg}
+              yawDeg={yawDeg}
+              onComplete={onFlightComplete}
+            />
+          )}
         </div>
       </div>
 

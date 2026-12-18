@@ -8,7 +8,11 @@ import {
   MIN_PLAYERS_TO_START,
   PLAYER_AVATARS,
   PLAYER_COLORS,
+  TEAM_IDS,
+  autoAssignBalancedTeams,
+  getActiveTeamIds,
   sanitizeGameConfig,
+  validateTeam2v2Roster,
   type AIPersonality,
   type GameActionPayload,
   type GameConfig,
@@ -16,6 +20,7 @@ import {
   type PublicRoomSummary,
   type RoomSlot,
   type RoomState,
+  type TeamId,
 } from '@risk-chess/shared';
 import { GameEngine } from '../engine/GameEngine.js';
 import { AIController } from '../engine/AIController.js';
@@ -121,6 +126,7 @@ export class RoomManager {
         status: room.status,
         boardLength: room.config.boardLength,
         penaltyMode: room.config.penaltyMode,
+        teamMode: room.config.teamMode,
       });
     }
     return list.sort((a, b) => a.roomId.localeCompare(b.roomId));
@@ -250,6 +256,7 @@ export class RoomManager {
       aiPersonality: 'steady',
       isHost: false,
       connected: true,
+      teamId: this.assignNextTeamForNewSlot(room),
     });
     room.socketToSlot.set(socketId, slotId);
     room.slotTokens.set(slotId, token);
@@ -383,6 +390,7 @@ export class RoomManager {
       aiPersonality: personality,
       isHost: false,
       connected: true,
+      teamId: this.assignNextTeamForNewSlot(room),
     });
     this.broadcastRoom(room);
     return { ok: true };
@@ -502,7 +510,67 @@ export class RoomManager {
       return { ok: false, error: '对局中仅可调整 AI 倍速' };
     }
 
+    const prevMode = room.config.teamMode;
     room.config = sanitizeGameConfig(patch, room.config);
+    if (room.config.teamMode === 'team_2v2' && prevMode !== 'team_2v2') {
+      const check = validateTeam2v2Roster(room.slots);
+      if (!check.ok) {
+        autoAssignBalancedTeams(room.slots, false);
+      }
+    }
+    this.broadcastRoom(room);
+    return { ok: true };
+  }
+
+  /** 为新加入的玩家或 AI 自动分配一个尚有空位的队伍 */
+  private assignNextTeamForNewSlot(room: InternalRoom): TeamId | undefined {
+    if (room.config.teamMode !== 'team_2v2') return undefined;
+    const expectedTotal = Math.max(4, room.slots.length + 1);
+    const activeTeams = getActiveTeamIds(Math.min(MAX_PLAYERS_PER_ROOM, expectedTotal));
+    const counts = new Map<TeamId, number>();
+    for (const s of room.slots) {
+      if (s.teamId) counts.set(s.teamId, (counts.get(s.teamId) ?? 0) + 1);
+    }
+    const available = activeTeams.find((tid) => (counts.get(tid) ?? 0) < 2);
+    return available ?? activeTeams[room.slots.length % activeTeams.length];
+  }
+
+  /** 修改玩家或 AI 所属队伍（房主可改任意人，玩家可改自己） */
+  public setSlotTeam(
+    socketId: string,
+    payload: { targetSlotId?: string; teamId: TeamId }
+  ): { ok: boolean; error?: string } {
+    const ctx = this.getSocketContext(socketId);
+    if (!ctx) return { ok: false, error: '未加入房间' };
+    const { room, slotId } = ctx;
+    if (room.status !== 'lobby') return { ok: false, error: '对局开始后不可变更队伍' };
+    if (!TEAM_IDS.includes(payload.teamId)) {
+      return { ok: false, error: '无效的队伍标识' };
+    }
+
+    const actor = room.slots.find((s) => s.slotId === slotId);
+    const targetId = payload.targetSlotId ?? slotId;
+    if (targetId !== slotId && !actor?.isHost) {
+      return { ok: false, error: '只有房主可以调整其他玩家的队伍' };
+    }
+    const target = room.slots.find((s) => s.slotId === targetId);
+    if (!target) return { ok: false, error: '目标玩家不存在' };
+
+    target.teamId = payload.teamId;
+    this.broadcastRoom(room);
+    return { ok: true };
+  }
+
+  /** 房主一键随机均衡分队 */
+  public randomizeTeams(socketId: string): { ok: boolean; error?: string } {
+    const ctx = this.getSocketContext(socketId);
+    if (!ctx) return { ok: false, error: '未加入房间' };
+    const { room, slotId } = ctx;
+    if (room.status !== 'lobby') return { ok: false, error: '对局开始后不可重新分队' };
+    if (!room.slots.find((s) => s.slotId === slotId)?.isHost) {
+      return { ok: false, error: '只有房主可以随机分队' };
+    }
+    autoAssignBalancedTeams(room.slots, true);
     this.broadcastRoom(room);
     return { ok: true };
   }
@@ -525,6 +593,12 @@ export class RoomManager {
     }
     if (room.slots.length < MIN_PLAYERS_TO_START) {
       return { ok: false, error: `至少需要 ${MIN_PLAYERS_TO_START} 名玩家（可点击「+ 添加 AI」）` };
+    }
+    if (room.config.teamMode === 'team_2v2') {
+      const check = validateTeam2v2Roster(room.slots);
+      if (!check.ok) {
+        return { ok: false, error: check.reason };
+      }
     }
 
     room.game = GameEngine.createInitialState(room.slots, room.config);
@@ -655,7 +729,14 @@ export class RoomManager {
         }
         maxSeqSeen = Math.max(maxSeqSeen, game.lastWalk.seq);
       }
-      if (game.lastFlight && game.lastFlight.seq > room.lastObservedEventSeq) {
+      if (game.lastFlightBatch && game.lastFlightBatch.length > 0) {
+        for (const f of game.lastFlightBatch) {
+          if (f.seq > room.lastObservedEventSeq) {
+            newAnimMs += f.durationMs + 150;
+            maxSeqSeen = Math.max(maxSeqSeen, f.seq);
+          }
+        }
+      } else if (game.lastFlight && game.lastFlight.seq > room.lastObservedEventSeq) {
         newAnimMs += game.lastFlight.durationMs + 150;
         maxSeqSeen = Math.max(maxSeqSeen, game.lastFlight.seq);
       }

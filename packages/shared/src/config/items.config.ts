@@ -295,13 +295,14 @@ export const SHOP_ITEMS: ItemDef[] = [
     category: 'sabotage',
     slotKind: 'tactic',
     rarity: 'legendary',
-    price: 420,
+    price: 340,
     maxDurability: 1,
     activeEffect: 'swap_scroll',
     targetType: 'player',
     shopWeight: 4,
-    shortDesc: '战术卡：与指定对手互换棋盘位置',
-    description: '撕开禁忌空间裂隙，与场上任意 1 名对手（含领跑者）立即互换所处位置！',
+    shortDesc: '战术卡：12格内互换位置（终点8格免疫·耗回合）',
+    description:
+      '撕开空间裂隙，与进度差 ≤ 12 格的场上目标互换位置（已登顶及距终点 ≤ 8 格冲刺区免疫）；换位后本回合直接结束，不再掷骰。',
   },
 ];
 

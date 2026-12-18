@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { GameActionPayload, GameConfig, RoomState } from '@risk-chess/shared';
+import type { GameActionPayload, GameConfig, RoomState, TeamId } from '@risk-chess/shared';
 import { getSocket, loadRoomSession, saveRoomSession } from './services/socket';
 import { LobbyView } from './components/LobbyView';
 import { GameView } from './components/GameView';
@@ -166,6 +166,10 @@ export default function App() {
       onUpdatePlayer={(patch) => emitWithAck('room:update_player', patch)}
       onUpdateConfig={(patch: Partial<GameConfig>) => emitWithAck('room:update_config', patch)}
       onApplyPreset={(presetId) => emitWithAck('room:apply_preset', { presetId })}
+      onSetTeam={(targetSlotId: string | undefined, teamId: TeamId) =>
+        emitWithAck('room:set_team', { targetSlotId, teamId })
+      }
+      onRandomizeTeams={() => emitWithAck('room:randomize_teams')}
       onStartGame={() => emitWithAck('room:start')}
     />
   );
