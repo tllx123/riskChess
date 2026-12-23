@@ -1,5 +1,6 @@
+import { useEffect, useState } from 'react';
 import type { EventCardKind, EventOutcomeCard } from '@risk-chess/shared';
-import { ShieldCheck, Sparkles, Swords } from 'lucide-react';
+import { ShieldAlert, ShieldCheck, Sparkles, Swords } from 'lucide-react';
 import { PlayerAvatar } from './PlayerAvatar';
 
 interface CardTheme {
@@ -145,7 +146,7 @@ const CARD_THEMES: Record<EventCardKind, CardTheme> = {
   },
 };
 
-/** 3D 多层视差浮雕事件结果卡片舞台 */
+/** 3D 多层视差浮雕事件结果卡片舞台（防住 vs 未防住强区分 + 防误触驻留锁） */
 export function EventCardOverlay({
   card,
   hasPendingFlight = false,
@@ -155,15 +156,43 @@ export function EventCardOverlay({
   hasPendingFlight?: boolean;
   onDismiss: () => void;
 }) {
+  const [canDismiss, setCanDismiss] = useState(false);
+
+  useEffect(() => {
+    if (!card) {
+      setCanDismiss(false);
+      return;
+    }
+    setCanDismiss(false);
+    const timer = window.setTimeout(() => setCanDismiss(true), 520);
+    return () => window.clearTimeout(timer);
+  }, [card?.seq, card]);
+
   if (!card) return null;
 
   const theme = CARD_THEMES[card.kind];
   const hasCounterDuels = Boolean(card.itemEmoji && card.itemName);
+  const isBlocked =
+    card.kind === 'hazard_success' ||
+    card.kind === 'anchor_save' ||
+    card.kind === 'hook_save' ||
+    card.kind === 'gamble_win';
+  const isBreached =
+    card.kind === 'hazard_fail' ||
+    card.kind === 'gamble_fail' ||
+    card.kind === 'slide_down' ||
+    card.kind === 'banana_slip' ||
+    card.kind === 'bribe_escape';
+
+  const handleBackdropClick = () => {
+    if (!canDismiss) return;
+    onDismiss();
+  };
 
   return (
     <div
-      onClick={onDismiss}
-      className="fixed inset-0 z-45 flex cursor-pointer items-center justify-center overflow-hidden bg-stone-950/55 p-4 backdrop-blur-[3px]"
+      onClick={handleBackdropClick}
+      className="fixed inset-0 z-45 flex cursor-pointer items-center justify-center overflow-hidden bg-stone-950/60 p-4 backdrop-blur-[3px]"
       style={{ perspective: '1200px' }}
     >
       {/* 旋转圣光射线背板 */}
@@ -176,18 +205,32 @@ export function EventCardOverlay({
 
       <div
         className={`animate-card-3d-reveal relative w-full max-w-md ${
-          theme.shake ? 'animate-card-shake' : ''
+          theme.shake ? 'animate-card-shake' : isBreached ? 'animate-breach-drop' : ''
         }`}
         style={{ transformStyle: 'preserve-3d' }}
       >
         <div
-          className={`animate-card-3d-float relative rounded-3xl border-2 ${theme.border} p-5 text-white`}
+          className={`animate-card-3d-float relative overflow-hidden rounded-3xl border-2 ${theme.border} p-5 text-white`}
           style={{
             background: theme.gradient,
             boxShadow: `${theme.glow}, 0 26px 52px rgba(0, 0, 0, 0.6)`,
             transformStyle: 'preserve-3d',
           }}
         >
+          {/* 防住/未防住状态印章横幅 */}
+          <div className="mb-3 flex items-center justify-center">
+            {isBlocked ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300/70 bg-emerald-500/25 px-3 py-0.5 text-[11px] font-black tracking-wider text-emerald-100 shadow">
+                <ShieldCheck className="h-3.5 w-3.5 text-emerald-300" />
+                已防住 · 危机化解
+              </span>
+            ) : isBreached ? (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-300/70 bg-rose-600/35 px-3 py-0.5 text-[11px] font-black tracking-wider text-rose-100 shadow">
+                <ShieldAlert className="h-3.5 w-3.5 text-rose-300" />
+                {card.kind === 'bribe_escape' ? '破财免灾 · 代价成交' : '未防住 · 遭受冲击'}
+              </span>
+            ) : null}
+          </div>
           {/* 顶层玩家名牌与勋章 */}
           <div
             className="flex items-center justify-between gap-2"
@@ -229,7 +272,10 @@ export function EventCardOverlay({
                     {card.itemName}
                   </span>
                 </div>
-                <div className="flex h-11 w-11 items-center justify-center rounded-full border border-white/30 bg-white/20 text-amber-300 shadow-lg">
+                <div className="relative flex h-11 w-11 items-center justify-center rounded-full border border-white/30 bg-white/20 text-amber-300 shadow-lg">
+                  {isBlocked && (
+                    <span className="animate-shield-pulse pointer-events-none absolute inset-0 rounded-full border-2 border-emerald-300" />
+                  )}
                   {card.kind === 'hazard_success' ||
                   card.kind === 'anchor_save' ||
                   card.kind === 'hook_save' ? (
@@ -294,8 +340,14 @@ export function EventCardOverlay({
             </div>
           )}
 
-          <div className="mt-3 text-center text-[10px] text-white/55">
-            {hasPendingFlight ? '点击卡片立即触发飞行动画' : '点击卡片立即继续'}
+          <div className="mt-3 flex items-center justify-center gap-2 text-[10px] text-white/65">
+            <span>
+              {!canDismiss
+                ? '演出锁定中…'
+                : hasPendingFlight
+                ? '点击卡片立即触发飞行动画'
+                : '点击卡片立即继续'}
+            </span>
           </div>
         </div>
       </div>

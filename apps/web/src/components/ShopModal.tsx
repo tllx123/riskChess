@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  BLESSING_MAP,
   HAZARD_EVENT_MAP,
   HAZARD_RADAR_LOOKAHEAD,
   HAZARD_TAG_META,
   ITEM_CATEGORY_META,
+  MAX_DEFENSE_EQUIPPED,
   RARITY_META,
   SHOP_ITEM_MAP,
   SHOP_REFRESH_COST,
@@ -11,6 +13,7 @@ import {
   TEAM_META,
   TEAM_SHOP_MAX_TRANSFERS,
   TEAM_SHOP_TRANSFER_CASH,
+  type BlessingId,
   type GameState,
   type HazardTag,
   type ItemCategory,
@@ -27,6 +30,7 @@ import {
   Radar,
   RefreshCw,
   ShoppingBag,
+  Sparkles,
   Trash2,
   Users,
   Zap,
@@ -40,6 +44,7 @@ interface ShopModalProps {
   onBuy: (itemId: string, offerId?: string) => void;
   onSell: (instanceId: string) => void;
   onRefresh: () => void;
+  onSelectBlessing?: (blessingId: BlessingId) => void;
   onTeamTransferCash?: () => void;
   onMinimize?: () => void;
   onDone: () => void;
@@ -52,6 +57,7 @@ export function ShopModal({
   onBuy,
   onSell,
   onRefresh,
+  onSelectBlessing,
   onTeamTransferCash,
   onMinimize,
   onDone,
@@ -175,6 +181,10 @@ export function ShopModal({
   }, [activeCat, coveredTags, game.config.enableSabotageItems, offers, radar.slideCount, radar.tagCounts]);
 
   const bagFull = me.inventory.length >= game.config.inventoryLimit;
+  const defenseCount = me.inventory.filter(
+    (it) => SHOP_ITEM_MAP[it.itemId]?.category === 'defense'
+  ).length;
+  const defenseFull = defenseCount >= MAX_DEFENSE_EQUIPPED;
   const tacticFull = (me.tacticCards?.length ?? 0) >= TACTIC_SLOT_LIMIT;
   const doneLabel = game.phase === 'PREP_SHOP' ? '整备完毕出发' : '离开商店';
 
@@ -246,7 +256,7 @@ export function ShopModal({
         className="flex h-[100dvh] w-full max-w-5xl flex-col overflow-hidden rounded-none border-0 border-amber-700/35 bg-[#FCF8EE] shadow-2xl sm:h-auto sm:max-h-[90vh] sm:rounded-2xl sm:border-2"
       >
         {/* 商店顶栏 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-900/15 bg-gradient-to-r from-amber-800 to-amber-700 px-3.5 py-2.5 text-white sm:px-5 sm:py-3.5">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-900/15 bg-gradient-to-r from-amber-800 to-amber-700 px-3.5 py-2.5 text-white sm:px-5 sm:py-3.5">
           <div className="flex min-w-0 items-center gap-2">
             <ShoppingBag className="h-5 w-5 shrink-0 text-amber-200 sm:h-6 sm:w-6" />
             <div className="min-w-0">
@@ -285,12 +295,68 @@ export function ShopModal({
           </div>
         </div>
 
-        <div className="truncate border-b border-amber-900/10 bg-amber-100/70 px-3.5 py-1 text-[11px] font-medium text-amber-950 sm:hidden">
+        <div className="shrink-0 truncate border-b border-amber-900/10 bg-amber-100/70 px-3.5 py-1 text-[11px] font-medium text-amber-950 sm:hidden">
           {reasonText}
         </div>
 
+        {/* 开局肉鸽秘境祝福三选一（仅开局整备阶段且房主启用时显示） */}
+        {game.phase === 'PREP_SHOP' &&
+          game.config.enableBlessings &&
+          onSelectBlessing &&
+          (me.prepBlessingChoices?.length ?? 0) > 0 && (
+            <div className="shrink-0 border-b border-amber-900/15 bg-gradient-to-r from-violet-50/90 via-amber-50/85 to-rose-50/80 px-3.5 py-2 sm:px-5">
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 font-extrabold text-amber-950">
+                  <Sparkles className="h-3.5 w-3.5 text-violet-600" />
+                  开局秘境祝福 · 三选一流派天赋
+                </span>
+                <span className="text-[11px] font-semibold text-stone-600">
+                  {me.blessingId
+                    ? `已锁定：${BLESSING_MAP[me.blessingId]?.emoji ?? ''} ${BLESSING_MAP[me.blessingId]?.name ?? ''}（出发前可切换）`
+                    : '点击选择一项本局被动祝福（未选出发将自动锁定首项）'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {me.prepBlessingChoices!.map((bid) => {
+                  const def = BLESSING_MAP[bid];
+                  if (!def) return null;
+                  const selected = me.blessingId === bid;
+                  return (
+                    <button
+                      key={bid}
+                      type="button"
+                      onClick={() => onSelectBlessing(bid)}
+                      className={`flex cursor-pointer items-start gap-2 rounded-xl border-2 px-2.5 py-1.5 text-left transition ${
+                        selected
+                          ? 'border-violet-500 bg-white shadow-sm ring-2 ring-violet-300/70'
+                          : 'border-amber-200/80 bg-white/80 hover:border-amber-400 hover:bg-white'
+                      }`}
+                    >
+                      <span className="mt-0.5 text-xl leading-none">{def.emoji}</span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate text-xs font-black text-stone-900">
+                            {def.name}
+                          </span>
+                          {selected && (
+                            <span className="shrink-0 rounded-full bg-violet-600 px-1.5 py-0.2 text-[9.5px] font-bold text-white">
+                              已选
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 text-[10.5px] leading-snug font-semibold text-stone-600">
+                          {def.tagline}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
         {/* 前方危机雷达条 + 组队协同切换/转账 */}
-        <div className="no-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-amber-900/10 bg-amber-50/90 px-3.5 py-2 text-xs sm:px-5 lg:flex-wrap lg:gap-2">
+        <div className="no-scrollbar flex shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-amber-900/10 bg-amber-50/90 px-3.5 py-2.5 text-xs sm:px-5 lg:flex-wrap lg:gap-2 lg:overflow-visible">
           {teammate && (
             <div className="inline-flex shrink-0 items-center rounded-lg border border-indigo-200 bg-white p-0.5 text-[11px] font-bold">
               <button
@@ -384,7 +450,7 @@ export function ShopModal({
         </div>
 
         {/* 移动端双 Tab 切换 */}
-        <div className="grid grid-cols-2 gap-2 border-b border-amber-900/10 bg-white/75 px-3.5 py-2 lg:hidden">
+        <div className="grid shrink-0 grid-cols-2 gap-2 border-b border-amber-900/10 bg-white/75 px-3.5 py-2 lg:hidden">
           <button
             type="button"
             onClick={() => setMobileTab('shop')}
@@ -452,21 +518,35 @@ export function ShopModal({
                 })}
               </div>
 
-              <button
-                type="button"
-                disabled={refreshesLeft <= 0 || me.cash < SHOP_REFRESH_COST}
-                onClick={onRefresh}
-                title={`花费 ${SHOP_REFRESH_COST} 金币刷新一批新货架`}
-                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-extrabold transition ${
-                  refreshesLeft > 0 && me.cash >= SHOP_REFRESH_COST
-                    ? 'cursor-pointer border-violet-300 bg-violet-50 text-violet-800 hover:bg-violet-100'
-                    : 'cursor-not-allowed border-stone-200 bg-stone-100 text-stone-400'
-                }`}
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>换一批 {SHOP_REFRESH_COST}金</span>
-                <span className="text-[10px] opacity-75">({refreshesLeft})</span>
-              </button>
+              {(() => {
+                const isFreeShadowRefresh =
+                  me.blessingId === 'shadow_merchant' && !me.freeRefreshUsedInShop;
+                const effectiveRefreshCost = isFreeShadowRefresh ? 0 : SHOP_REFRESH_COST;
+                const canRefresh = refreshesLeft > 0 && me.cash >= effectiveRefreshCost;
+                return (
+                  <button
+                    type="button"
+                    disabled={!canRefresh}
+                    onClick={onRefresh}
+                    title={
+                      isFreeShadowRefresh
+                        ? '暗影商贩祝福：本次进店首次刷新免费！'
+                        : `花费 ${SHOP_REFRESH_COST} 金币刷新一批新货架`
+                    }
+                    className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border px-2.5 py-1.5 text-xs font-extrabold transition ${
+                      canRefresh
+                        ? isFreeShadowRefresh
+                          ? 'cursor-pointer border-violet-400 bg-violet-100 text-violet-900 hover:bg-violet-200'
+                          : 'cursor-pointer border-violet-300 bg-violet-50 text-violet-800 hover:bg-violet-100'
+                        : 'cursor-not-allowed border-stone-200 bg-stone-100 text-stone-400'
+                    }`}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>{isFreeShadowRefresh ? '首刷免费' : `换一批 ${SHOP_REFRESH_COST}金`}</span>
+                    <span className="text-[10px] opacity-75">({refreshesLeft})</span>
+                  </button>
+                );
+              })()}
             </div>
 
             {/* 动态货架网格 */}
@@ -475,10 +555,15 @@ export function ShopModal({
                 const item = SHOP_ITEM_MAP[offer.itemId];
                 if (!item) return null;
                 const isSold = Boolean(offer.sold);
-                const slotFull = item.slotKind === 'tactic' ? tacticFull : bagFull;
+                const isDefenseBlocked = item.category === 'defense' && defenseFull;
+                const slotFull =
+                  item.slotKind === 'tactic' ? tacticFull : bagFull || isDefenseBlocked;
                 const canAfford = me.cash >= offer.price;
+                const isSurvivalSlotPrompt =
+                  !isSold && !bagFull && defenseFull && item.category === 'survival';
                 const isRecommended =
                   !isSold &&
+                  !isDefenseBlocked &&
                   ((item.countersTags?.some(
                     (t) => (radar.tagCounts[t] ?? 0) > 0 && !coveredTags.has(t)
                   ) ??
@@ -535,6 +620,11 @@ export function ShopModal({
                                   雷达推荐
                                 </span>
                               )}
+                              {isSurvivalSlotPrompt && !isRecommended && (
+                                <span className="shrink-0 rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                                  保命位推荐
+                                </span>
+                              )}
                             </div>
                             <div className="mt-0.5 flex flex-wrap items-center gap-1">
                               <span
@@ -583,10 +673,12 @@ export function ShopModal({
                       >
                         {isSold
                           ? '已购入'
+                          : isDefenseBlocked
+                          ? `专项已满(${MAX_DEFENSE_EQUIPPED}/${MAX_DEFENSE_EQUIPPED})`
                           : slotFull
                           ? item.slotKind === 'tactic'
                             ? '战术卡已满'
-                            : '防具已满'
+                            : '行囊已满'
                           : canAfford
                           ? '购买装备'
                           : '金币不足'}
@@ -614,10 +706,28 @@ export function ShopModal({
             <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-0.5">
               {/* 防具行囊 */}
               <div>
-                <div className="mb-1.5 flex items-center gap-1 text-xs font-extrabold text-emerald-900">
-                  <Backpack className="h-3.5 w-3.5" />
-                  防具与保命行囊 ({me.inventory.length}/{game.config.inventoryLimit})
+                <div className="mb-1.5 flex items-center justify-between gap-1 text-xs font-extrabold text-emerald-900">
+                  <span className="inline-flex items-center gap-1">
+                    <Backpack className="h-3.5 w-3.5" />
+                    防具与保命行囊 ({me.inventory.length}/{game.config.inventoryLimit})
+                  </span>
+                  <span
+                    title="无论背包容量多少，专项防护装最多同时携带 3 件，剩余格位请配备保命神器"
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                      defenseFull
+                        ? 'bg-amber-100 text-amber-900'
+                        : 'bg-emerald-50 text-emerald-700'
+                    }`}
+                  >
+                    专项 {defenseCount}/{MAX_DEFENSE_EQUIPPED}
+                  </span>
                 </div>
+                {defenseFull && !bagFull && (
+                  <div className="mb-2 rounded-lg border border-amber-300/80 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-900">
+                    专项防具已达上限（{MAX_DEFENSE_EQUIPPED}/{MAX_DEFENSE_EQUIPPED}），剩余{' '}
+                    {game.config.inventoryLimit - me.inventory.length} 格可配备保命神器！
+                  </div>
+                )}
                 {me.inventory.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-stone-200 py-4 text-center text-xs text-stone-400">
                     暂未配备防具或保命神器

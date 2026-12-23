@@ -713,13 +713,18 @@ export class RoomManager {
     // 仅统计尚未计入过的新演出事件，避免 AI 连续购物/操作时重复累加旧骰子和走步耗时
     if (game.phase !== 'PREP_SHOP') {
       const stepMs = Math.max(210, Math.round(380 / speed));
-      const diceWaitMs = Math.max(560, Math.round(1080 / speed));
-      const cardWaitMs = Math.max(1200, Math.round(2250 / Math.min(2, speed)));
+      const normalDiceWaitMs = Math.max(560, Math.round(1080 / speed));
+      const gambleSpeed = Math.min(2, Math.max(1, speed));
+      const gambleDiceWaitMs =
+        Math.max(420, Math.round(760 / gambleSpeed)) +
+        Math.max(580, Math.round(920 / gambleSpeed)) +
+        Math.max(760, Math.round(1150 / gambleSpeed));
+      const cardWaitMs = Math.max(1500, Math.round(2500 / Math.min(2, Math.max(1, speed))));
       let newAnimMs = 0;
       let maxSeqSeen = room.lastObservedEventSeq;
 
       if (game.lastDice && game.lastDice.seq > room.lastObservedEventSeq) {
-        newAnimMs += diceWaitMs;
+        newAnimMs += game.lastDice.gamble ? gambleDiceWaitMs : normalDiceWaitMs;
         maxSeqSeen = Math.max(maxSeqSeen, game.lastDice.seq);
       }
       if (game.lastWalk && game.lastWalk.seq > room.lastObservedEventSeq) {
@@ -744,6 +749,16 @@ export class RoomManager {
         newAnimMs += cardWaitMs;
         maxSeqSeen = Math.max(maxSeqSeen, game.lastEventCard.seq);
       }
+      if (game.lastFateSpin && game.lastFateSpin.seq > room.lastObservedEventSeq) {
+        const effSpeed = Math.min(2, Math.max(1, speed));
+        const fateWaitMs =
+          Math.max(1250, Math.round(1950 / effSpeed)) +
+          Math.max(420, Math.round(620 / effSpeed)) +
+          Math.max(1650, Math.round(2550 / effSpeed)) +
+          120;
+        newAnimMs += fateWaitMs;
+        maxSeqSeen = Math.max(maxSeqSeen, game.lastFateSpin.seq);
+      }
 
       room.lastObservedEventSeq = maxSeqSeen;
       if (newAnimMs > 0) {
@@ -764,6 +779,8 @@ export class RoomManager {
       const baseGapMs =
         game.phase === 'PREP_SHOP'
           ? Math.max(70, Math.round(110 / speed))
+          : needsAI.action.type === 'SPIN_FATE'
+          ? Math.max(420, Math.round(780 / speed))
           : isShopAction
           ? Math.max(120, Math.round(200 / speed))
           : Math.max(220, Math.round(450 / speed));

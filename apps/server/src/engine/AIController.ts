@@ -1,7 +1,9 @@
 import {
   HAZARD_EVENT_MAP,
   HAZARD_RADAR_LOOKAHEAD,
+  MAX_DEFENSE_EQUIPPED,
   RISK_BRANCH_FORBID_BRIBE,
+  SHADOW_MERCHANT_BRIBE_DISCOUNT,
   SHOP_ITEM_MAP,
   SHOP_REFRESH_COST,
   SWAP_FINISH_SAFE_ZONE,
@@ -29,12 +31,33 @@ export class AIController {
   } | null {
     if (state.phase === 'GAME_OVER') return null;
 
-    // 1. 开局整备：从个人动态货架采购防具与战术卡
+    // 1. 开局整备：若开启秘境祝福则先按性格选定祝福，再从动态货架采购防具与战术卡
     if (state.phase === 'PREP_SHOP') {
       const target = targetPlayerId
         ? state.players.find((p) => p.id === targetPlayerId && !p.prepReady)
         : state.players.find((p) => p.isAI && !p.prepReady);
       if (!target) return null;
+
+      if (
+        state.config.enableBlessings &&
+        !target.blessingId &&
+        target.prepBlessingChoices &&
+        target.prepBlessingChoices.length > 0
+      ) {
+        const preferredOrder =
+          target.aiPersonality === 'gambler'
+            ? (['gambler_soul', 'bounty_hunter', 'road_bully', 'shadow_merchant'] as const)
+            : target.aiPersonality === 'trickster'
+            ? (['road_bully', 'gambler_soul', 'shadow_merchant', 'bounty_hunter'] as const)
+            : (['shadow_merchant', 'bounty_hunter', 'gambler_soul', 'road_bully'] as const);
+        const picked =
+          preferredOrder.find((id) => target.prepBlessingChoices?.includes(id)) ??
+          target.prepBlessingChoices[0];
+        return {
+          playerId: target.id,
+          action: { type: 'SELECT_BLESSING', blessingId: picked },
+        };
+      }
 
       const buyAction = this.pickBestOfferToBuy(state, target, target.prepShopOffers);
       if (buyAction) return { playerId: target.id, action: buyAction };
@@ -57,12 +80,16 @@ export class AIController {
       const buyAction = this.pickBestOfferToBuy(state, player, state.pendingAction.offers);
       if (buyAction) return { playerId: pid, action: buyAction };
 
-      // 货架全没合适防具且手头充裕时尝试刷新一次货架
+      // 货架全没合适防具（满3防具后改为看保命神器）且手头充裕时尝试刷新一次货架
+      const defenseCount = player.inventory.filter(
+        (it) => SHOP_ITEM_MAP[it.itemId]?.category === 'defense'
+      ).length;
+      const wantedCategory = defenseCount >= MAX_DEFENSE_EQUIPPED ? 'survival' : 'defense';
       if (
         state.pendingAction.refreshesLeft > 0 &&
         player.cash >= SHOP_REFRESH_COST + 220 &&
         player.inventory.length < state.config.inventoryLimit &&
-        state.pendingAction.offers.every((o) => o.sold || SHOP_ITEM_MAP[o.itemId]?.category !== 'defense')
+        state.pendingAction.offers.every((o) => o.sold || SHOP_ITEM_MAP[o.itemId]?.category !== wantedCategory)
       ) {
         return { playerId: pid, action: { type: 'SHOP_REFRESH' } };
       }
@@ -138,11 +165,19 @@ export class AIController {
       const player = state.players.find((p) => p.id === pid);
       const teammate = state.players.find((p) => p.id === pending.teammateId);
       if (player && teammate && teammate.inventory.length < state.config.inventoryLimit) {
+        const allyDefenseCount = teammate.inventory.filter(
+          (it) => SHOP_ITEM_MAP[it.itemId]?.category === 'defense'
+        ).length;
         const allyCovered = this.getCoveredTags(teammate);
-        const gift = player.inventory.find((it) => {
-          const def = SHOP_ITEM_MAP[it.itemId];
-          return def?.category === 'defense' && def.countersTags?.some((t) => !allyCovered.has(t));
-        });
+        const gift =
+          allyDefenseCount < MAX_DEFENSE_EQUIPPED
+            ? player.inventory.find((it) => {
+                const def = SHOP_ITEM_MAP[it.itemId];
+                return (
+                  def?.category === 'defense' && def.countersTags?.some((t) => !allyCovered.has(t))
+                );
+              })
+            : player.inventory.find((it) => SHOP_ITEM_MAP[it.itemId]?.category === 'survival');
         if (gift && player.inventory.length >= 2) {
           return {
             playerId: pid,
@@ -164,14 +199,23 @@ export class AIController {
       const teammate = state.players.find((p) => p.id === pending.teammateId);
       if (player && teammate && !teammate.finishedAtFinish) {
         if (player.inventory.length > 0 && teammate.inventory.length < state.config.inventoryLimit) {
-          return {
-            playerId: pid,
-            action: {
-              type: 'RESOLVE_PIONEER_ASSIST',
-              choice: 'transfer_item',
-              instanceId: player.inventory[0].instanceId,
-            },
-          };
+          const allyDefenseCount = teammate.inventory.filter(
+            (it) => SHOP_ITEM_MAP[it.itemId]?.category === 'defense'
+          ).length;
+          const transferable = player.inventory.find((it) => {
+            const def = SHOP_ITEM_MAP[it.itemId];
+            return def?.category !== 'defense' || allyDefenseCount < MAX_DEFENSE_EQUIPPED;
+          });
+          if (transferable) {
+            return {
+              playerId: pid,
+              action: {
+                type: 'RESOLVE_PIONEER_ASSIST',
+                choice: 'transfer_item',
+                instanceId: transferable.instanceId,
+              },
+            };
+          }
         }
         if (player.tacticCards.length > 0 && teammate.tacticCards.length < TACTIC_SLOT_LIMIT) {
           return {
@@ -209,6 +253,65 @@ export class AIController {
       return {
         playerId: pid,
         action: { type: 'RESOLVE_PUSH_LUCK', push: shouldPush },
+      };
+    }
+
+    // 5.5 星象奇遇转盘：AI 自动点击开启转盘
+    if (state.phase === 'FATE_DECISION' && state.pendingAction?.type === 'FATE_DECISION') {
+      return {
+        playerId: state.pendingAction.playerId,
+        action: { type: 'SPIN_FATE' },
+      };
+    }
+
+    // 5.6 掠夺/补充道具超格替换抉择：对比新旧道具价值与折现收益
+    if (
+      state.phase === 'ITEM_REPLACE_DECISION' &&
+      state.pendingAction?.type === 'ITEM_REPLACE_DECISION'
+    ) {
+      const pending = state.pendingAction;
+      const pid = pending.playerId;
+      const player = state.players.find((p) => p.id === pid);
+      if (!player) {
+        return { playerId: pid, action: { type: 'RESOLVE_ITEM_REPLACE', discardInstanceId: null } };
+      }
+
+      const tagCounts = this.scanUpcomingHazardTags(state, player.position);
+      const scoreItem = (owned: OwnedItem): number => {
+        const def = SHOP_ITEM_MAP[owned.itemId];
+        if (!def) return 0;
+        const durRatio = owned.durability / Math.max(1, owned.maxDurability);
+        let score = def.price * (0.4 + 0.6 * durRatio);
+        if (def.countersAnyHazard) score += 160;
+        if (def.passiveKind === 'prevent_return_start') score += 150;
+        if (def.category === 'defense' && def.countersTags) {
+          const hits = def.countersTags.reduce((sum, t) => sum + (tagCounts[t] ?? 0), 0);
+          score += hits > 0 ? 110 + hits * 35 : -50;
+        }
+        return score;
+      };
+
+      const pool = pending.slotKind === 'tactic' ? player.tacticCards : player.inventory;
+      const replaceable = pool.filter((it) => {
+        if (pending.reason !== 'defense_cap') return true;
+        return SHOP_ITEM_MAP[it.itemId]?.category === 'defense';
+      });
+      if (replaceable.length === 0) {
+        return { playerId: pid, action: { type: 'RESOLVE_ITEM_REPLACE', discardInstanceId: null } };
+      }
+
+      replaceable.sort((a, b) => scoreItem(a) - scoreItem(b));
+      const weakest = replaceable[0];
+      const incomingScore = scoreItem(pending.incomingItem);
+      const weakestScore = scoreItem(weakest);
+      const shouldReplace = incomingScore > weakestScore + pending.fallbackCash * 0.7;
+
+      return {
+        playerId: pid,
+        action: {
+          type: 'RESOLVE_ITEM_REPLACE',
+          discardInstanceId: shouldReplace ? weakest.instanceId : null,
+        },
       };
     }
 
@@ -278,10 +381,14 @@ export class AIController {
         const rank = this.getRank(state, state.pendingAction.nodeIndex);
         const progressRatio = rank / Math.max(1, state.finishIndex);
         const req = computeBribeRequirement(hz.dangerLevel, progressRatio);
+        const finalBribeCost =
+          player.blessingId === 'shadow_merchant'
+            ? Math.round(req.cashCost * SHADOW_MERCHANT_BRIBE_DISCOUNT)
+            : req.cashCost;
         const hasDropEquip = player.inventory.length > 0 || player.tacticCards.length > 0;
         const canBribe =
           !(isRiskBranch && RISK_BRANCH_FORBID_BRIBE) &&
-          player.cash >= req.cashCost &&
+          player.cash >= finalBribeCost &&
           (!req.requireDropItem || hasDropEquip);
 
         // 在中后段高身位且付得起阶梯高价与必弃装代价时，才破财买命保位
@@ -440,6 +547,10 @@ export class AIController {
       ...player.tacticCards.map((i) => i.itemId),
     ]);
 
+    const defenseCount = player.inventory.filter(
+      (it) => SHOP_ITEM_MAP[it.itemId]?.category === 'defense'
+    ).length;
+
     let bestOffer: ShopOffer | null = null;
     let bestScore = 0;
 
@@ -454,6 +565,7 @@ export class AIController {
         if (player.tacticCards.length >= TACTIC_SLOT_LIMIT) continue;
       } else {
         if (player.inventory.length >= state.config.inventoryLimit) continue;
+        if (def.category === 'defense' && defenseCount >= MAX_DEFENSE_EQUIPPED) continue;
       }
 
       if (ownedItemIds.has(def.id) && def.category !== 'defense') continue;

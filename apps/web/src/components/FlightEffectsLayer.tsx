@@ -144,10 +144,16 @@ export function FlightEffectsLayer({
     }
   }
 
-  const arcZ = Math.sin(eased * Math.PI) * 90;
+  const arcZ = Math.sin(eased * Math.PI) * 110;
+  const tiltPitch =
+    flight.kind === 'slide_down' || flight.kind === 'return_start'
+      ? Math.sin(eased * Math.PI) * 28
+      : -Math.sin(eased * Math.PI) * 16;
+  const yawSpin =
+    flight.kind === 'swap' ? Math.sin(eased * Math.PI * 2) * 24 : Math.sin(eased * Math.PI) * 16;
   const billboardTransform = is3D
-    ? `translate3d(-50%, -50%, ${Math.round(28 + arcZ)}px) rotateZ(${-yawDeg}deg) rotateX(${-tiltDeg}deg)`
-    : 'translate(-50%, -50%)';
+    ? `translate3d(-50%, -50%, ${Math.round(28 + arcZ)}px) rotateZ(${-yawDeg}deg) rotateX(${-tiltDeg + tiltPitch}deg) rotateY(${yawSpin}deg)`
+    : `translate(-50%, -50%) rotate(${tiltPitch * 0.45}deg) scale(${1 + Math.sin(eased * Math.PI) * 0.14})`;
 
   return (
     <div

@@ -1,24 +1,38 @@
 import { randomUUID } from 'node:crypto';
 import {
   BANANA_RETREAT_STEPS,
+  BLESSINGS,
+  BLESSING_MAP,
   CHRONO_ANCHOR_RETREAT_STEPS,
   COLLISION_KICK_STEPS,
   COLLISION_STEAL_CASH,
   FATE_EVENTS,
   FATE_STAR_CHASE_STEPS,
   FLIGHT_STYLE_CONFIG,
+  GAMBLER_SOUL_EXTRA_BONUS,
   GAMBLE_SUCCESS_MIN_ROLL,
   GUST_HORN_RETREAT_STEPS,
   HAZARD_EVENT_MAP,
   HAZARD_RADAR_LOOKAHEAD,
+  HAZARD_STREAK_BONUS_PER_STACK,
+  HAZARD_STREAK_MAX_STACK,
   HAZARD_TAG_META,
+  LEADER_BOUNTY_MIN_LEAD,
+  LEADER_BOUNTY_REWARD_CASH,
   MAX_CHAIN_DEPTH,
+  MAX_DEFENSE_EQUIPPED,
   MAX_LOG_HISTORY,
   PUSH_LUCK_BONUS_CASH,
   PUSH_LUCK_FAIL_PENALTY_CASH,
+  REVENGE_BONUS_STEPS,
+  REVENGE_MIN_PROGRESS_RANK,
+  REVENGE_TURNS_GRANTED,
   RISK_BRANCH_BONUS_MULTIPLIER,
   RISK_BRANCH_DURABILITY_COST,
   RISK_BRANCH_FORBID_BRIBE,
+  ROAD_BULLY_EXTRA_CASH,
+  ROAD_BULLY_EXTRA_KICK,
+  SHADOW_MERCHANT_BRIBE_DISCOUNT,
   SHOP_DISCOUNT_RATE,
   SHOP_ITEMS,
   SHOP_ITEM_MAP,
@@ -50,7 +64,10 @@ import {
   WIND_SCROLL_BONUS_STEPS,
   computeBribeRequirement,
   generateBoard,
+  getFateCategory,
+  pickWeightedFateEvent,
   sanitizeGameConfig,
+  type BlessingId,
   type BroadcastEvent,
   type DiceRollEvent,
   type EventOutcomeCard,
@@ -64,6 +81,7 @@ import {
   type HazardTag,
   type ItemDef,
   type OwnedItem,
+  type PendingItemReplacement,
   type PlayerState,
   type RoomSlot,
   type ShopOffer,
@@ -130,6 +148,11 @@ export class GameEngine {
       teamId: slot.teamId,
       finishedAtFinish: false,
       shopTransferCount: 0,
+      blessingId: null,
+      prepBlessingChoices: [],
+      hazardStreak: 0,
+      revengeTurns: 0,
+      freeRefreshUsedInShop: false,
       stats: {
         hazardsCountered: 0,
         hazardsFailed: 0,
@@ -171,6 +194,7 @@ export class GameEngine {
       lastDice: null,
       lastWalk: null,
       lastEventCard: null,
+      lastFateSpin: null,
       lastBroadcast: {
         seq: 1,
         tone: 'info',
@@ -203,6 +227,17 @@ export class GameEngine {
     const helperEngine = new GameEngine(initialState, rng);
     for (const p of initialState.players) {
       p.prepShopOffers = helperEngine.generateShopOffers(p, 1, true);
+      // 仅在开启秘境祝福时为每位玩家随机发放 3 个不重复的开局祝福选项
+      if (config.enableBlessings) {
+        const pool = BLESSINGS.map((b) => b.id);
+        for (let i = pool.length - 1; i > 0; i--) {
+          const j = Math.floor(rng() * (i + 1));
+          [pool[i], pool[j]] = [pool[j], pool[i]];
+        }
+        p.prepBlessingChoices = pool.slice(0, 3);
+      } else {
+        p.prepBlessingChoices = [];
+      }
     }
 
     return initialState;
@@ -222,6 +257,8 @@ export class GameEngine {
         return this.handleShopSell(playerId, action.instanceId);
       case 'SHOP_REFRESH':
         return this.handleShopRefresh(playerId);
+      case 'SELECT_BLESSING':
+        return this.handleSelectBlessing(playerId, action.blessingId);
       case 'SHOP_DONE':
         return this.handleShopDone(playerId);
       case 'OPEN_ANYWHERE_SHOP':
@@ -240,10 +277,14 @@ export class GameEngine {
         return this.handleResolveCollision(playerId, action.choice);
       case 'RESOLVE_PUSH_LUCK':
         return this.handleResolvePushLuck(playerId, action.push);
+      case 'SPIN_FATE':
+        return this.handleSpinFate(playerId);
       case 'RESOLVE_ALLY_MEET':
         return this.handleResolveAllyMeet(playerId, action.choice, action.instanceId);
       case 'RESOLVE_PIONEER_ASSIST':
         return this.handleResolvePioneerAssist(playerId, action.choice, action.instanceId);
+      case 'RESOLVE_ITEM_REPLACE':
+        return this.handleResolveItemReplace(playerId, action.discardInstanceId);
       case 'TEAM_TRANSFER_CASH':
         return this.handleTeamTransferCash(playerId);
       case 'TEAM_ULTIMATE':
@@ -316,7 +357,8 @@ export class GameEngine {
     bonusSteps: number,
     totalSteps: number,
     isRemote?: boolean,
-    label?: string
+    label?: string,
+    gamble?: DiceRollEvent['gamble']
   ): number {
     const seq = this.nextSeq();
     this.state.lastDice = {
@@ -327,6 +369,7 @@ export class GameEngine {
       totalSteps,
       isRemote,
       label,
+      gamble,
     };
     return seq;
   }
@@ -504,9 +547,11 @@ export class GameEngine {
     };
 
     if (isPrep) {
-      // 开局商店：保证 4 件核心防具都在 + 随机 4 件保命神器/战术卡
+      // 开局商店：保证 4 件核心防具都在（方便玩家按雷达 4 选 3）+ 保底 2 件保命神器激活第 4 格 + 战术卡
       allowedItems.filter((it) => it.category === 'defense').forEach(addItem);
-      addItem(weightedPickOne(allowedItems.filter((it) => it.category === 'survival')));
+      const survivalPool = allowedItems.filter((it) => it.category === 'survival');
+      addItem(weightedPickOne(survivalPool));
+      addItem(weightedPickOne(survivalPool));
       addItem(weightedPickOne(allowedItems.filter((it) => it.category === 'mobility')));
       if (this.state.config.enableSabotageItems) {
         addItem(weightedPickOne(allowedItems.filter((it) => it.category === 'sabotage')));
@@ -518,6 +563,8 @@ export class GameEngine {
       }
     } else {
       // 局内动态商店：优先 1~2 件贴合前方危机的防具 + 保命神器 + 推进/互坑战术卡，总计 6 件
+      // 若玩家已携带满额专项防具，则保底提供 2 件保命神器方便填满剩余行囊格位
+      const defenseAtCap = this.countDefenseItems(player) >= MAX_DEFENSE_EQUIPPED;
       const aheadTags = this.scanAheadTags(player.position);
       const defensePool = allowedItems.filter((it) => it.category === 'defense');
       defensePool.sort((a, b) => {
@@ -526,18 +573,25 @@ export class GameEngine {
         return bHits - aHits;
       });
       addItem(defensePool[0]);
-      if (defensePool.length > 1 && this.rng() < 0.72) {
+      if (!defenseAtCap && defensePool.length > 1 && this.rng() < 0.72) {
         addItem(defensePool[1]);
       }
 
-      addItem(weightedPickOne(allowedItems.filter((it) => it.category === 'survival')));
+      const survivalPool = allowedItems.filter((it) => it.category === 'survival');
+      addItem(weightedPickOne(survivalPool));
+      if (defenseAtCap) {
+        addItem(weightedPickOne(survivalPool));
+      }
       addItem(weightedPickOne(allowedItems.filter((it) => it.category === 'mobility')));
       if (this.state.config.enableSabotageItems) {
         addItem(weightedPickOne(allowedItems.filter((it) => it.category === 'sabotage')));
       }
 
+      const fillerPool = defenseAtCap
+        ? allowedItems.filter((it) => it.category !== 'defense')
+        : allowedItems;
       while (picked.length < 6) {
-        const next = weightedPickOne(allowedItems);
+        const next = weightedPickOne(fillerPool) ?? weightedPickOne(allowedItems);
         if (!next) break;
         addItem(next);
       }
@@ -567,6 +621,152 @@ export class GameEngine {
         sold: false,
       };
     });
+  }
+
+  /** 统计玩家当前防具行囊中已携带的专项防护装件数 */
+  private countDefenseItems(player: PlayerState): number {
+    let count = 0;
+    for (const it of player.inventory) {
+      if (SHOP_ITEM_MAP[it.itemId]?.category === 'defense') {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /** 判断某件入背包类道具能否放入玩家防具行囊（校验总容量 + 专项防具固定 3 件上限） */
+  private canAddToInventory(player: PlayerState, itemId: string): { ok: boolean; error?: string } {
+    if (player.inventory.length >= this.state.config.inventoryLimit) {
+      return {
+        ok: false,
+        error: `防具行囊已满（上限 ${this.state.config.inventoryLimit} 件），请先回收旧装备`,
+      };
+    }
+    const def = SHOP_ITEM_MAP[itemId];
+    if (def?.category === 'defense' && this.countDefenseItems(player) >= MAX_DEFENSE_EQUIPPED) {
+      return {
+        ok: false,
+        error: `专项防护装最多携带 ${MAX_DEFENSE_EQUIPPED} 件，剩余格位请配备保命神器`,
+      };
+    }
+    return { ok: true };
+  }
+
+  /** 判断某件道具入槽时触发的超限原因（null 表示可直接入槽） */
+  private getSlotOverflowReason(
+    player: PlayerState,
+    itemId: string
+  ): PendingItemReplacement['reason'] | null {
+    const def = SHOP_ITEM_MAP[itemId];
+    if (!def) return null;
+    if (def.slotKind === 'tactic') {
+      return player.tacticCards.length >= TACTIC_SLOT_LIMIT ? 'tactic_full' : null;
+    }
+    if (def.category === 'defense' && this.countDefenseItems(player) >= MAX_DEFENSE_EQUIPPED) {
+      return 'defense_cap';
+    }
+    if (player.inventory.length >= this.state.config.inventoryLimit) {
+      return 'bag_full';
+    }
+    return null;
+  }
+
+  /** 进入超格/达上限道具替换丢弃抉择阶段（支持多成员依次排队） */
+  private enterItemReplaceDecision(
+    replacements: PendingItemReplacement[],
+    afterAction:
+      | { kind: 'return_turn_action' }
+      | { kind: 'advance_turn' }
+      | { kind: 'checkpoint_push_luck'; nodeIndex: number }
+  ): void {
+    if (replacements.length === 0) return;
+    const [first, ...rest] = replacements;
+    this.state.phase = 'ITEM_REPLACE_DECISION';
+    this.state.pendingAction = {
+      type: 'ITEM_REPLACE_DECISION',
+      ...first,
+      afterAction,
+      queuedReplacements: rest.length > 0 ? rest : undefined,
+    };
+    this.refreshDeadline();
+  }
+
+  /** 处理掠夺或补充获得道具超格时的丢弃替换或放弃折现抉择 */
+  private handleResolveItemReplace(
+    playerId: string,
+    discardInstanceId: string | null
+  ): EngineResult {
+    if (
+      this.state.phase !== 'ITEM_REPLACE_DECISION' ||
+      this.state.pendingAction?.type !== 'ITEM_REPLACE_DECISION'
+    ) {
+      return { ok: false, error: '当前不在道具替换抉择阶段' };
+    }
+    const pending = this.state.pendingAction;
+    if (pending.playerId !== playerId) {
+      return { ok: false, error: '当前不是你的道具替换操作权' };
+    }
+    const player = this.getPlayer(playerId);
+    if (!player) return { ok: false, error: '玩家不存在' };
+
+    const incomingDef = SHOP_ITEM_MAP[pending.incomingItem.itemId];
+    const incomingName = `${incomingDef?.emoji ?? '🎒'} ${incomingDef?.name ?? '道具'}`;
+
+    if (discardInstanceId) {
+      const targetList = pending.slotKind === 'tactic' ? player.tacticCards : player.inventory;
+      const idx = targetList.findIndex((it) => it.instanceId === discardInstanceId);
+      if (idx === -1) {
+        return { ok: false, error: '未找到要丢弃的旧道具' };
+      }
+      const oldItem = targetList[idx];
+      const oldDef = SHOP_ITEM_MAP[oldItem.itemId];
+      if (pending.reason === 'defense_cap' && oldDef?.category !== 'defense') {
+        return {
+          ok: false,
+          error: `专项防护装已达上限（${MAX_DEFENSE_EQUIPPED} 件），只能丢弃已有专项防具进行替换`,
+        };
+      }
+      targetList.splice(idx, 1);
+      delete pending.incomingItem.boughtThisShopPrice;
+      delete pending.incomingItem.offerId;
+      targetList.push(pending.incomingItem);
+      this.pushLog(
+        'good',
+        `${player.avatar} ${player.name} 丢弃了【${oldDef?.emoji ?? '🎒'} ${oldDef?.name ?? '旧道具'}】，换装收下【${incomingName}】！`
+      );
+    } else {
+      if (pending.fallbackCash > 0) {
+        player.cash += pending.fallbackCash;
+        this.pushLog(
+          'neutral',
+          `${player.avatar} ${player.name} 放弃了【${incomingName}】，保留原装备并折现 +${pending.fallbackCash} 金！`
+        );
+      } else {
+        this.pushLog(
+          'neutral',
+          `${player.avatar} ${player.name} 放弃了【${incomingName}】，保留原有装备。`
+        );
+      }
+    }
+
+    const queue = pending.queuedReplacements ?? [];
+    if (queue.length > 0) {
+      this.enterItemReplaceDecision(queue, pending.afterAction);
+      return { ok: true };
+    }
+
+    this.state.pendingAction = null;
+    if (pending.afterAction.kind === 'return_turn_action') {
+      this.state.phase = 'TURN_ACTION';
+      this.refreshDeadline();
+    } else if (pending.afterAction.kind === 'checkpoint_push_luck') {
+      if (!this.tryEnterPushLuck(player, pending.afterAction.nodeIndex)) {
+        this.advanceTurn();
+      }
+    } else {
+      this.advanceTurn();
+    }
+    return { ok: true };
   }
 
   /** 判断当前玩家是否处于商店可买卖状态，并返回货架上下文 */
@@ -633,11 +833,9 @@ export class GameEngine {
         };
       }
     } else {
-      if (player.inventory.length >= this.state.config.inventoryLimit) {
-        return {
-          ok: false,
-          error: `防具行囊已满（上限 ${this.state.config.inventoryLimit} 件），请先回收旧装备`,
-        };
+      const check = this.canAddToInventory(player, def.id);
+      if (!check.ok) {
+        return check;
       }
     }
 
@@ -726,6 +924,79 @@ export class GameEngine {
   }
 
   /** 花费金币刷新当次商店动态货架 */
+  /** 开局整备阶段选择秘境祝福流派（支持在整备完成前自由切换） */
+  private handleSelectBlessing(playerId: string, blessingId: BlessingId): EngineResult {
+    if (!this.state.config.enableBlessings) {
+      return { ok: false, error: '本局未开启开局秘境祝福' };
+    }
+    if (this.state.phase !== 'PREP_SHOP') {
+      return { ok: false, error: '只能在开局整备阶段选择秘境祝福' };
+    }
+    const player = this.getPlayer(playerId);
+    if (!player) return { ok: false, error: '玩家不存在' };
+    if (player.prepReady) {
+      return { ok: false, error: '你已完成开局整备，无法再更换祝福' };
+    }
+    const choices = player.prepBlessingChoices ?? [];
+    if (choices.length > 0 && !choices.includes(blessingId)) {
+      return { ok: false, error: '该秘境祝福不在你的可选列表内' };
+    }
+    const def = BLESSING_MAP[blessingId];
+    if (!def) return { ok: false, error: '未知的秘境祝福' };
+    player.blessingId = blessingId;
+    this.pushLog('good', `${player.avatar} ${player.name} 锁定了开局祝福【${def.emoji} ${def.name}】`);
+    return { ok: true };
+  }
+
+  /** 计算当前触发“领跑悬赏”的唯一第一名玩家 ID（需领先第二名至少 4 格） */
+  private getLeaderBountyTargetId(): string | null {
+    if (!this.state.config.enableComebackMechanics) return null;
+    const active = this.state.players.filter((p) => !p.finishedAtFinish);
+    if (active.length < 2) return null;
+    const ranked = active
+      .map((p) => ({ id: p.id, rank: this.getProgressRank(p.position) }))
+      .sort((a, b) => b.rank - a.rank);
+    if (ranked[0].rank - ranked[1].rank >= LEADER_BOUNTY_MIN_LEAD) {
+      return ranked[0].id;
+    }
+    return null;
+  }
+
+  /** 若攻击/整蛊命中领跑悬赏目标，立即发放悬赏奖金 */
+  private awardLeaderBountyIfHit(
+    attacker: PlayerState,
+    target: PlayerState,
+    sourceLabel: string
+  ): number {
+    if (attacker.id === target.id || this.areTeammates(attacker, target)) return 0;
+    const leaderId = this.getLeaderBountyTargetId();
+    if (!leaderId || leaderId !== target.id) return 0;
+    attacker.cash += LEADER_BOUNTY_REWARD_CASH;
+    this.pushLog(
+      'good',
+      `🎯 ${attacker.avatar} ${attacker.name} 用「${sourceLabel}」重创领跑者 ${target.name}，斩获悬赏奖金 +${LEADER_BOUNTY_REWARD_CASH} 金！`
+    );
+    return LEADER_BOUNTY_REWARD_CASH;
+  }
+
+  /** 递增危机化解连击层数并计算额外连击赏金 */
+  private awardHazardStreakBonus(player: PlayerState): { streak: number; streakBonus: number } {
+    if (!this.state.config.enableComebackMechanics) {
+      return { streak: 0, streakBonus: 0 };
+    }
+    const nextStreak = (player.hazardStreak ?? 0) + 1;
+    player.hazardStreak = nextStreak;
+    if (nextStreak < 2) {
+      return { streak: nextStreak, streakBonus: 0 };
+    }
+    const stacks = Math.min(nextStreak - 1, HAZARD_STREAK_MAX_STACK);
+    const perStack =
+      player.blessingId === 'bounty_hunter'
+        ? HAZARD_STREAK_BONUS_PER_STACK * 2
+        : HAZARD_STREAK_BONUS_PER_STACK;
+    return { streak: nextStreak, streakBonus: stacks * perStack };
+  }
+
   private handleShopRefresh(playerId: string): EngineResult {
     const access = this.getShopAccess(playerId);
     if (!access.allowed) return { ok: false, error: access.error };
@@ -733,17 +1004,27 @@ export class GameEngine {
     const player = this.getPlayer(playerId);
     if (!player) return { ok: false, error: '玩家不存在' };
 
+    const isFreeShadowRefresh =
+      player.blessingId === 'shadow_merchant' && !player.freeRefreshUsedInShop;
+    const refreshCost = isFreeShadowRefresh ? 0 : SHOP_REFRESH_COST;
+
     if (this.state.phase === 'PREP_SHOP') {
       if (player.prepShopRefreshesLeft <= 0) {
         return { ok: false, error: '本轮商店换批次数已用完' };
       }
-      if (player.cash < SHOP_REFRESH_COST) {
-        return { ok: false, error: `刷新货架需要 ${SHOP_REFRESH_COST} 金币` };
+      if (player.cash < refreshCost) {
+        return { ok: false, error: `刷新货架需要 ${refreshCost} 金币` };
       }
-      player.cash -= SHOP_REFRESH_COST;
+      player.cash -= refreshCost;
+      if (isFreeShadowRefresh) player.freeRefreshUsedInShop = true;
       player.prepShopRefreshesLeft -= 1;
       player.prepShopOffers = this.generateShopOffers(player, 1, true);
-      this.pushLog('neutral', `${player.avatar} ${player.name} 花费 ${SHOP_REFRESH_COST} 金刷新了起点货架`);
+      this.pushLog(
+        'neutral',
+        `${player.avatar} ${player.name} ${
+          isFreeShadowRefresh ? '触发暗影商贩免费' : `花费 ${refreshCost} 金`
+        }刷新了起点货架`
+      );
       return { ok: true };
     }
 
@@ -754,17 +1035,23 @@ export class GameEngine {
       if (this.state.pendingAction.refreshesLeft <= 0) {
         return { ok: false, error: '本次逛店刷新次数已用完' };
       }
-      if (player.cash < SHOP_REFRESH_COST) {
-        return { ok: false, error: `刷新货架需要 ${SHOP_REFRESH_COST} 金币` };
+      if (player.cash < refreshCost) {
+        return { ok: false, error: `刷新货架需要 ${refreshCost} 金币` };
       }
-      player.cash -= SHOP_REFRESH_COST;
+      player.cash -= refreshCost;
+      if (isFreeShadowRefresh) player.freeRefreshUsedInShop = true;
       this.state.pendingAction.refreshesLeft -= 1;
       this.state.pendingAction.offers = this.generateShopOffers(
         player,
         this.state.pendingAction.markupRate,
         false
       );
-      this.pushLog('neutral', `${player.avatar} ${player.name} 花费 ${SHOP_REFRESH_COST} 金刷新了商栈货架`);
+      this.pushLog(
+        'neutral',
+        `${player.avatar} ${player.name} ${
+          isFreeShadowRefresh ? '触发暗影商贩免费' : `花费 ${refreshCost} 金`
+        }刷新了商栈货架`
+      );
       return { ok: true };
     }
 
@@ -772,8 +1059,11 @@ export class GameEngine {
   }
 
   /** 离店时清除当次购入标记，使其转为正式旧装备 */
-  private clearShopSessionMarks(player: PlayerState): void {
+  private clearShopSessionMarks(player: PlayerState, resetFreeRefresh = true): void {
     player.shopTransferCount = 0;
+    if (resetFreeRefresh) {
+      player.freeRefreshUsedInShop = false;
+    }
     for (const item of player.inventory) {
       delete item.boughtThisShopPrice;
       delete item.offerId;
@@ -833,6 +1123,22 @@ export class GameEngine {
     if (this.state.phase === 'PREP_SHOP') {
       const player = this.getPlayer(playerId);
       if (!player) return { ok: false, error: '玩家不存在' };
+      if (
+        this.state.config.enableBlessings &&
+        !player.blessingId &&
+        player.prepBlessingChoices &&
+        player.prepBlessingChoices.length > 0
+      ) {
+        const autoBlessingId = player.prepBlessingChoices[0];
+        player.blessingId = autoBlessingId;
+        const autoDef = BLESSING_MAP[autoBlessingId];
+        if (autoDef) {
+          this.pushLog(
+            'good',
+            `${player.avatar} ${player.name} 出发前未选择祝福，已自动锁定【${autoDef.emoji} ${autoDef.name}】`
+          );
+        }
+      }
       this.clearShopSessionMarks(player);
       player.prepReady = true;
 
@@ -856,7 +1162,8 @@ export class GameEngine {
     ) {
       const pending = this.state.pendingAction;
       const player = this.getPlayer(playerId)!;
-      this.clearShopSessionMarks(player);
+      // 随身商店模式下同回合允许反复开合，离店不重置暗影商贩免费刷新标记（改由回合切换时重置）
+      this.clearShopSessionMarks(player, pending.reason !== 'anywhere');
       this.state.pendingAction = null;
 
       if (pending.reason === 'anywhere') {
@@ -1061,6 +1368,7 @@ export class GameEngine {
         }
 
         if (def.activeEffect === 'gust_horn') {
+          const bountyCash = this.awardLeaderBountyIfHit(player, target, def.name);
           const from = target.position;
           const to = this.stepBackwardFrom(from, GUST_HORN_RETREAT_STEPS);
           target.position = to;
@@ -1070,10 +1378,15 @@ export class GameEngine {
             heroEmoji: '📯',
             title: '遭狂风号角袭击！',
             subtitle: `${player.name} 吹响号角将你吹退`,
-            badgeText: '互坑整蛊',
+            badgeText: bountyCash > 0 ? '悬赏命中' : '互坑整蛊',
             itemEmoji: def.emoji,
             itemName: def.name,
-            chips: [{ label: `后退 ${GUST_HORN_RETREAT_STEPS} 格 (#${from} → #${to})`, tone: 'bad' }],
+            chips: [
+              { label: `后退 ${GUST_HORN_RETREAT_STEPS} 格 (#${from} → #${to})`, tone: 'bad' },
+              ...(bountyCash > 0
+                ? [{ label: `${player.name} 领跑悬赏 +${bountyCash}金`, tone: 'gold' as const }]
+                : []),
+            ],
           });
           this.pushLog(
             'sabotage',
@@ -1083,16 +1396,22 @@ export class GameEngine {
         }
 
         if (def.activeEffect === 'web_bola') {
+          const bountyCash = this.awardLeaderBountyIfHit(player, target, def.name);
           target.debuffs.slowCap = WEB_BOLA_STEP_CAP;
           this.emitEventCard(target, {
             kind: 'sabotage',
             heroEmoji: '🕸️',
             title: '蛛网束缚命中！',
             subtitle: `${player.name} 对你投出束缚魔网`,
-            badgeText: '互坑整蛊',
+            badgeText: bountyCash > 0 ? '悬赏命中' : '互坑整蛊',
             itemEmoji: def.emoji,
             itemName: def.name,
-            chips: [{ label: `下回合至多走 ${WEB_BOLA_STEP_CAP} 步`, tone: 'bad' }],
+            chips: [
+              { label: `下回合至多走 ${WEB_BOLA_STEP_CAP} 步`, tone: 'bad' },
+              ...(bountyCash > 0
+                ? [{ label: `${player.name} 领跑悬赏 +${bountyCash}金`, tone: 'gold' as const }]
+                : []),
+            ],
           });
           this.pushLog(
             'sabotage',
@@ -1103,6 +1422,7 @@ export class GameEngine {
         }
 
         if (def.activeEffect === 'thief_fox') {
+          const bountyCash = this.awardLeaderBountyIfHit(player, target, def.name);
           const allTargetItems: Array<{ from: OwnedItem[]; index: number }> = [
             ...target.inventory.map((_, i) => ({ from: target.inventory, index: i })),
             ...target.tacticCards.map((_, i) => ({ from: target.tacticCards, index: i })),
@@ -1112,25 +1432,35 @@ export class GameEngine {
           delete stolen.boughtThisShopPrice;
           delete stolen.offerId;
           const stolenDef = SHOP_ITEM_MAP[stolen.itemId];
-          const destList =
-            stolenDef?.slotKind === 'tactic' ? player.tacticCards : player.inventory;
-          const destLimit =
-            stolenDef?.slotKind === 'tactic'
-              ? TACTIC_SLOT_LIMIT
-              : this.state.config.inventoryLimit;
+          const isTacticStolen = stolenDef?.slotKind === 'tactic';
+          const overflowReason = this.getSlotOverflowReason(player, stolen.itemId);
+          const cashGain = Math.round((stolenDef?.price ?? 160) * 0.6);
 
-          if (destList.length < destLimit) {
-            destList.push(stolen);
+          if (!overflowReason) {
+            (isTacticStolen ? player.tacticCards : player.inventory).push(stolen);
             this.pushLog(
               'sabotage',
               `${player.avatar} ${player.name} 派出【盗宝飞狐】，从 ${target.name} 偷走了【${stolenDef?.name ?? '道具'}】！`
             );
           } else {
-            const cashGain = Math.round((stolenDef?.price ?? 160) * 0.6);
-            player.cash += cashGain;
             this.pushLog(
               'sabotage',
-              `${player.avatar} ${player.name} 偷走 ${target.name} 的【${stolenDef?.name ?? '道具'}】因栏位已满折现 ${cashGain} 金！`
+              `${player.avatar} ${player.name} 派出【盗宝飞狐】顺走了 ${target.name} 的【${stolenDef?.name ?? '道具'}】，因栏位已满需选择丢弃旧道具或折现 ${cashGain} 金！`
+            );
+            this.enterItemReplaceDecision(
+              [
+                {
+                  playerId: player.id,
+                  incomingItem: stolen,
+                  slotKind: isTacticStolen ? 'tactic' : 'bag',
+                  reason: overflowReason,
+                  sourceTitle: '盗宝飞狐掠夺得手',
+                  sourceEmoji: '🦊',
+                  sourceDetail: `从 ${target.name} 处顺走【${stolenDef?.emoji ?? '🎒'} ${stolenDef?.name ?? '道具'}】`,
+                  fallbackCash: cashGain,
+                },
+              ],
+              { kind: 'return_turn_action' }
             );
           }
           this.emitEventCard(player, {
@@ -1138,20 +1468,33 @@ export class GameEngine {
             heroEmoji: '🦊',
             title: '盗宝飞狐得手！',
             subtitle: `成功从 ${target.name} 顺走装备`,
-            badgeText: '窃宝成功',
+            badgeText: bountyCash > 0 ? '悬赏窃宝' : '窃宝成功',
             itemEmoji: stolenDef?.emoji,
             itemName: stolenDef?.name,
-            chips: [{ label: `夺取【${stolenDef?.name ?? '道具'}】`, tone: 'good' }],
+            chips: [
+              {
+                label: overflowReason
+                  ? `夺取【${stolenDef?.name ?? '道具'}】· 待选替换`
+                  : `夺取【${stolenDef?.name ?? '道具'}】`,
+                tone: 'good',
+              },
+              ...(bountyCash > 0
+                ? [{ label: `领跑悬赏 +${bountyCash}金`, tone: 'gold' as const }]
+                : []),
+            ],
           });
           return { ok: true };
         }
 
         if (def.activeEffect === 'swap_scroll') {
+          const isTacticalAllySwap = this.areTeammates(player, target);
+          const bountyCash = isTacticalAllySwap
+            ? 0
+            : this.awardLeaderBountyIfHit(player, target, def.name);
           const myOld = player.position;
           const targetOld = target.position;
           player.position = targetOld;
           target.position = myOld;
-          const isTacticalAllySwap = this.areTeammates(player, target);
           this.emitFlight(
             'swap',
             player.id,
@@ -1165,7 +1508,7 @@ export class GameEngine {
             heroEmoji: '🌀',
             title: isTacticalAllySwap ? '队友战术空间换位！' : '空间错位大挪移！',
             subtitle: `${player.name} 与${isTacticalAllySwap ? '队友 ' : ' '}${target.name} 互换位置`,
-            badgeText: isTacticalAllySwap ? '双人协同' : '空间换位',
+            badgeText: isTacticalAllySwap ? '双人协同' : bountyCash > 0 ? '悬赏换位' : '空间换位',
             itemEmoji: def.emoji,
             itemName: def.name,
             chips: [
@@ -1174,6 +1517,9 @@ export class GameEngine {
                 label: `${target.name} #${targetOld} → #${myOld}`,
                 tone: isTacticalAllySwap ? 'neutral' : 'bad',
               },
+              ...(bountyCash > 0
+                ? [{ label: `领跑悬赏 +${bountyCash}金`, tone: 'gold' as const }]
+                : []),
               { label: '本回合行动结束', tone: 'neutral' },
             ],
           });
@@ -1268,7 +1614,12 @@ export class GameEngine {
       values = [rollD6()];
     }
 
-    const bonus = buffs.windBonus ?? 0;
+    const windBonus = buffs.windBonus ?? 0;
+    const revengeBonus = (player.revengeTurns ?? 0) > 0 ? REVENGE_BONUS_STEPS : 0;
+    if (revengeBonus > 0) {
+      player.revengeTurns = Math.max(0, (player.revengeTurns ?? 0) - 1);
+    }
+    const bonus = windBonus + revengeBonus;
     let totalSteps = values.reduce((a, b) => a + b, 0) + bonus;
 
     let capNote = '';
@@ -1284,6 +1635,8 @@ export class GameEngine {
       ? '命运遥控骰'
       : buffs.doubleDice
       ? '疾风双骰'
+      : revengeBonus > 0
+      ? `⚡ 复仇疾行 (+${revengeBonus}步)`
       : player.pushLuckActive
       ? '🔥 贪心连掷狂飙骰'
       : mode === 'steady'
@@ -1293,7 +1646,10 @@ export class GameEngine {
     const diceSeq = this.emitDice(player.id, values, bonus, totalSteps, isRemote, diceLabel);
 
     const diceText = values.join('+');
-    const bonusText = bonus > 0 ? `+顺风${bonus}` : '';
+    const bonusParts: string[] = [];
+    if (windBonus > 0) bonusParts.push(`+顺风${windBonus}`);
+    if (revengeBonus > 0) bonusParts.push(`+复仇${revengeBonus}`);
+    const bonusText = bonusParts.join('');
     this.pushLog(
       'neutral',
       `${player.avatar} ${player.name} 掷出 ${mode === 'steady' && !isRemote && !buffs.doubleDice ? '【稳步骰】' : ''}[${diceText}]${bonusText} → 前进 ${totalSteps} 步${capNote}`
@@ -1612,29 +1968,50 @@ export class GameEngine {
         }
         player.cash += 80;
         let tacticGiftNote = '';
-        if (player.tacticCards.length < TACTIC_SLOT_LIMIT) {
-          const tacticPool = SHOP_ITEMS.filter(
-            (it) =>
-              it.slotKind === 'tactic' &&
-              it.price <= 230 &&
-              (this.state.config.enableSabotageItems || it.category !== 'sabotage')
-          );
-          if (tacticPool.length > 0) {
-            const gift = tacticPool[Math.floor(this.rng() * tacticPool.length)];
-            player.tacticCards.push({
-              instanceId: randomUUID(),
-              itemId: gift.id,
-              durability: gift.maxDurability,
-              maxDurability: gift.maxDurability,
-              acquiredRound: this.state.round,
-            });
+        let checkpointPendingReplace: PendingItemReplacement | null = null;
+        const tacticPool = SHOP_ITEMS.filter(
+          (it) =>
+            it.slotKind === 'tactic' &&
+            it.price <= 230 &&
+            (this.state.config.enableSabotageItems || it.category !== 'sabotage')
+        );
+        if (tacticPool.length > 0) {
+          const gift = tacticPool[Math.floor(this.rng() * tacticPool.length)];
+          const newCard: OwnedItem = {
+            instanceId: randomUUID(),
+            itemId: gift.id,
+            durability: gift.maxDurability,
+            maxDurability: gift.maxDurability,
+            acquiredRound: this.state.round,
+          };
+          if (player.tacticCards.length < TACTIC_SLOT_LIMIT) {
+            player.tacticCards.push(newCard);
             tacticGiftNote = ` 并获赠战术卡【${gift.emoji} ${gift.name}】！`;
+          } else {
+            checkpointPendingReplace = {
+              playerId: player.id,
+              incomingItem: newCard,
+              slotKind: 'tactic',
+              reason: 'tactic_full',
+              sourceTitle: '安全营地战术补给',
+              sourceEmoji: '⛺',
+              sourceDetail: `营地补给箱开出【${gift.emoji} ${gift.name}】，战术卡槽已满`,
+              fallbackCash: 0,
+            };
+            tacticGiftNote = ` 并发现战术补给【${gift.emoji} ${gift.name}】（槽满待选替换）！`;
           }
         }
         this.pushLog(
           'good',
           `${player.avatar} ${player.name} 抵达安全营地【${node.name}】，绑定复活点 +80 金${tacticGiftNote}`
         );
+        if (checkpointPendingReplace) {
+          this.enterItemReplaceDecision([checkpointPendingReplace], {
+            kind: 'checkpoint_push_luck',
+            nodeIndex,
+          });
+          return;
+        }
         if (this.tryEnterPushLuck(player, nodeIndex)) return;
         this.advanceTurn();
         return;
@@ -1682,7 +2059,18 @@ export class GameEngine {
         return;
       }
       case 'fate': {
-        this.resolveFateNode(player, nodeIndex, chainDepth);
+        this.state.phase = 'FATE_DECISION';
+        this.state.pendingAction = {
+          type: 'FATE_DECISION',
+          playerId: player.id,
+          nodeIndex,
+          chainDepth,
+        };
+        this.refreshDeadline();
+        this.pushLog(
+          'neutral',
+          `✨ ${player.avatar} ${player.name} 踩中星象奇遇格（#${nodeIndex}），命运转盘已开启！`
+        );
         return;
       }
       case 'shortcut_up': {
@@ -1834,10 +2222,22 @@ export class GameEngine {
 
     if (target && target.id !== player.id) {
       if (!this.tryBlockSabotageWithDoll(target, player, choice === 'kick' ? '同格撞飞' : '同格劫财')) {
+        const bountyCash = this.awardLeaderBountyIfHit(
+          player,
+          target,
+          choice === 'kick' ? '同格撞飞' : '同格劫财'
+        );
+        const isRoadBully = player.blessingId === 'road_bully';
         if (choice === 'kick') {
           const from = target.position;
           const to = this.stepBackwardFrom(from, COLLISION_KICK_STEPS);
           target.position = to;
+          let extraStolen = 0;
+          if (isRoadBully) {
+            extraStolen = Math.min(target.cash, ROAD_BULLY_EXTRA_CASH);
+            target.cash -= extraStolen;
+            player.cash += extraStolen;
+          }
           this.emitFlight(
             'slide_down',
             target.id,
@@ -1849,30 +2249,66 @@ export class GameEngine {
             kind: 'collision_kick',
             heroEmoji: '💥',
             title: '狭路相逢被撞飞！',
-            subtitle: `${player.name} 一脚将你踹出战局`,
-            badgeText: '同格撞击',
-            chips: [{ label: `后退 ${COLLISION_KICK_STEPS} 格 (#${from} → #${to})`, tone: 'bad' }],
+            subtitle: `${player.name} 一脚将你踹出战局${extraStolen > 0 ? `并顺手抢走 ${extraStolen} 金` : ''}`,
+            badgeText: bountyCash > 0 ? '悬赏撞击' : isRoadBully ? '路霸双效' : '同格撞击',
+            chips: [
+              { label: `后退 ${COLLISION_KICK_STEPS} 格 (#${from} → #${to})`, tone: 'bad' },
+              ...(extraStolen > 0
+                ? [{ label: `路霸顺手劫财 -${extraStolen}金`, tone: 'bad' as const }]
+                : []),
+              ...(bountyCash > 0
+                ? [{ label: `${player.name} 悬赏 +${bountyCash}金`, tone: 'gold' as const }]
+                : []),
+            ],
           });
           this.pushLog(
             'sabotage',
-            `${player.avatar} ${player.name} 在第 ${pending.nodeIndex} 格一脚将 ${target.name} 撞退至 #${to}！`
+            `${player.avatar} ${player.name} 在第 ${pending.nodeIndex} 格一脚将 ${target.name} 撞退至 #${to}${
+              extraStolen > 0 ? `（暴躁路霸额外抢走 ${extraStolen} 金）` : ''
+            }！`
           );
           this.emitBroadcast('warning', '同格猛撞！', `${player.name} 把 ${target.name} 踹退了 ${COLLISION_KICK_STEPS} 格！`);
         } else {
           const stolen = Math.min(target.cash, COLLISION_STEAL_CASH);
           target.cash -= stolen;
           player.cash += stolen;
+          let bullyKickTo: number | null = null;
+          if (isRoadBully) {
+            const from = target.position;
+            const to = this.stepBackwardFrom(from, ROAD_BULLY_EXTRA_KICK);
+            if (to !== from) {
+              target.position = to;
+              bullyKickTo = to;
+              this.emitFlight(
+                'slide_down',
+                target.id,
+                from,
+                to,
+                `💥 路霸顺脚踹退 ${ROAD_BULLY_EXTRA_KICK} 格`
+              );
+            }
+          }
           this.emitEventCard(player, {
             kind: 'collision_steal',
             heroEmoji: '💰',
             title: '狭路顺手劫财！',
-            subtitle: `从同格对手 ${target.name} 口袋顺走路费`,
-            badgeText: '同格劫财',
-            chips: [{ label: `+${stolen} 金币`, tone: 'gold' }],
+            subtitle: `从同格对手 ${target.name} 口袋顺走路费${bullyKickTo !== null ? `并顺脚踹退至 #${bullyKickTo}` : ''}`,
+            badgeText: bountyCash > 0 ? '悬赏劫财' : isRoadBully ? '路霸双效' : '同格劫财',
+            chips: [
+              { label: `+${stolen} 金币`, tone: 'gold' },
+              ...(bullyKickTo !== null
+                ? [{ label: `路霸踹退 ${ROAD_BULLY_EXTRA_KICK} 格 (#${bullyKickTo})`, tone: 'good' as const }]
+                : []),
+              ...(bountyCash > 0
+                ? [{ label: `领跑悬赏 +${bountyCash}金`, tone: 'gold' as const }]
+                : []),
+            ],
           });
           this.pushLog(
             'sabotage',
-            `${player.avatar} ${player.name} 在第 ${pending.nodeIndex} 格趁乱从 ${target.name} 顺走 ${stolen} 金！`
+            `${player.avatar} ${player.name} 在第 ${pending.nodeIndex} 格趁乱从 ${target.name} 顺走 ${stolen} 金${
+              bullyKickTo !== null ? `（暴躁路霸顺脚踹退至 #${bullyKickTo}）` : ''
+            }！`
           );
           this.emitBroadcast('info', '同格劫财！', `${player.name} 从 ${target.name} 处抢走 ${stolen} 金！`);
         }
@@ -1926,11 +2362,19 @@ export class GameEngine {
           return { ok: false, error: '背包或战术卡槽中找不到该装备' };
         }
         const destList = isTactic ? teammate.tacticCards : teammate.inventory;
-        const destLimit = isTactic ? TACTIC_SLOT_LIMIT : this.state.config.inventoryLimit;
-        if (destList.length >= destLimit) {
-          this.state.phase = 'ALLY_MEET_DECISION';
-          this.state.pendingAction = pending;
-          return { ok: false, error: `队友 ${teammate.name} 的${isTactic ? '战术卡槽' : '防具行囊'}已满` };
+        if (isTactic) {
+          if (destList.length >= TACTIC_SLOT_LIMIT) {
+            this.state.phase = 'ALLY_MEET_DECISION';
+            this.state.pendingAction = pending;
+            return { ok: false, error: `队友 ${teammate.name} 的战术卡槽已满` };
+          }
+        } else {
+          const check = this.canAddToInventory(teammate, sourceList[idx].itemId);
+          if (!check.ok) {
+            this.state.phase = 'ALLY_MEET_DECISION';
+            this.state.pendingAction = pending;
+            return { ok: false, error: `队友 ${teammate.name}：${check.error}` };
+          }
         }
 
         const [transferred] = sourceList.splice(idx, 1);
@@ -2025,9 +2469,15 @@ export class GameEngine {
         return { ok: false, error: '背包或战术卡槽中找不到该装备' };
       }
       const destList = isTactic ? teammate.tacticCards : teammate.inventory;
-      const destLimit = isTactic ? TACTIC_SLOT_LIMIT : this.state.config.inventoryLimit;
-      if (destList.length >= destLimit) {
-        return { ok: false, error: `队友 ${teammate.name} 的${isTactic ? '战术卡槽' : '防具行囊'}已满` };
+      if (isTactic) {
+        if (destList.length >= TACTIC_SLOT_LIMIT) {
+          return { ok: false, error: `队友 ${teammate.name} 的战术卡槽已满` };
+        }
+      } else {
+        const check = this.canAddToInventory(teammate, sourceList[idx].itemId);
+        if (!check.ok) {
+          return { ok: false, error: `队友 ${teammate.name}：${check.error}` };
+        }
       }
 
       this.state.pendingAction = null;
@@ -2205,22 +2655,42 @@ export class GameEngine {
     );
     const members = this.state.players.filter((p) => p.teamId === teamId);
     const notes: string[] = [];
+    const pendingReplacements: PendingItemReplacement[] = [];
     for (const m of members) {
       m.cash += TEAM_ULTIMATE_SUPPLY_CASH;
-      if (tacticPool.length > 0 && m.tacticCards.length < TACTIC_SLOT_LIMIT) {
+      if (tacticPool.length > 0) {
         const gift = tacticPool[Math.floor(this.rng() * tacticPool.length)];
-        m.tacticCards.push({
+        const newCard: OwnedItem = {
           instanceId: randomUUID(),
           itemId: gift.id,
           durability: gift.maxDurability,
           maxDurability: gift.maxDurability,
           acquiredRound: this.state.round,
-        });
-        notes.push(`${m.name}+${gift.emoji}${gift.name}`);
+        };
+        if (m.tacticCards.length < TACTIC_SLOT_LIMIT) {
+          m.tacticCards.push(newCard);
+          notes.push(`${m.name}+${gift.emoji}${gift.name}`);
+        } else {
+          pendingReplacements.push({
+            playerId: m.id,
+            incomingItem: newCard,
+            slotKind: 'tactic',
+            reason: 'tactic_full',
+            sourceTitle: '公会补给空投',
+            sourceEmoji: '💰',
+            sourceDetail: `空投获赠【${gift.emoji} ${gift.name}】，战术卡槽已满`,
+            fallbackCash: 100,
+          });
+          notes.push(`${m.name}卡满待选替换`);
+        }
       } else {
         m.cash += 100;
-        notes.push(`${m.name}卡满折现+100金`);
+        notes.push(`${m.name}折现+100金`);
       }
+    }
+
+    if (pendingReplacements.length > 0) {
+      this.enterItemReplaceDecision(pendingReplacements, { kind: 'return_turn_action' });
     }
 
     this.emitEventCard(player, {
@@ -2440,12 +2910,16 @@ export class GameEngine {
         ? Math.round(hz.successBonusCash * RISK_BRANCH_BONUS_MULTIPLIER)
         : hz.successBonusCash;
       const luckExtra = player.pushLuckActive ? PUSH_LUCK_BONUS_CASH : 0;
-      const totalBonus = baseBonus + luckExtra;
+      const { streak, streakBonus } = this.awardHazardStreakBonus(player);
+      const totalBonus = baseBonus + luckExtra + streakBonus;
       player.cash += totalBonus;
 
       const chips: Array<{ label: string; tone: 'good' | 'bad' | 'neutral' | 'gold' }> = [
         { label: `+${totalBonus} 金币`, tone: 'gold' },
       ];
+      if (streak >= 2 && streakBonus > 0) {
+        chips.push({ label: `🔥 ${streak}连击 +${streakBonus}金`, tone: 'gold' });
+      }
       if (isRiskBranch) {
         chips.push({ label: `险道破甲 -${durabilityCost}耐久`, tone: 'bad' });
         chips.push({ label: `险道悬赏 ×${RISK_BRANCH_BONUS_MULTIPLIER}`, tone: 'gold' });
@@ -2542,13 +3016,17 @@ export class GameEngine {
         ? Math.round(hz.successBonusCash * RISK_BRANCH_BONUS_MULTIPLIER)
         : hz.successBonusCash;
       const luckExtra = player.pushLuckActive ? PUSH_LUCK_BONUS_CASH : 0;
-      const totalBonus = baseBonus + luckExtra;
+      const { streak, streakBonus } = this.awardHazardStreakBonus(player);
+      const totalBonus = baseBonus + luckExtra + streakBonus;
       player.cash += totalBonus;
       teammate.cash += TEAM_ASSIST_REWARD_CASH;
       this.addTeamBond(player.teamId, TEAM_BOND_GAIN_ASSIST, '近距联防援护');
 
       const chips: Array<{ label: string; tone: 'good' | 'bad' | 'neutral' | 'gold' }> = [
         { label: `化解赏金 +${totalBonus}金`, tone: 'gold' },
+        ...(streak >= 2 && streakBonus > 0
+          ? [{ label: `🔥 ${streak}连击 +${streakBonus}金`, tone: 'gold' as const }]
+          : []),
         { label: `${teammate.name} 援护 +${TEAM_ASSIST_REWARD_CASH}金`, tone: 'good' },
         { label: `羁绊 +${TEAM_BOND_GAIN_ASSIST}`, tone: 'gold' },
       ];
@@ -2601,13 +3079,33 @@ export class GameEngine {
     if (mode === 'gamble') {
       this.state.pendingAction = null;
       const minRoll = GAMBLE_SUCCESS_MIN_ROLL[hz.dangerLevel];
-      const roll = 1 + Math.floor(this.rng() * 6);
-      this.emitDice(player.id, [roll], 0, roll, false, `🎲 搏命硬闯 (需≥${minRoll})`);
+      const rawRoll = 1 + Math.floor(this.rng() * 6);
+      const hasGamblerSoul = player.blessingId === 'gambler_soul';
+      const roll = hasGamblerSoul ? Math.min(6, rawRoll + 1) : rawRoll;
+      const gambleBonus = roll - rawRoll;
+      const gambleSuccess = roll >= minRoll;
+      const gambleNearMiss = !gambleSuccess && roll === minRoll - 1;
+      this.emitDice(
+        player.id,
+        [rawRoll],
+        gambleBonus,
+        roll,
+        false,
+        `🎲 搏命生死骰 (需≥${minRoll}${hasGamblerSoul ? ' · 赌徒+1' : ''})`,
+        {
+          targetMin: minRoll,
+          success: gambleSuccess,
+          nearMiss: gambleNearMiss,
+          bonusApplied: gambleBonus > 0,
+        }
+      );
 
-      if (roll >= minRoll) {
+      if (gambleSuccess) {
         player.stats.hazardsCountered += 1;
         const luckExtra = player.pushLuckActive ? PUSH_LUCK_BONUS_CASH : 0;
-        const rewardCash = hz.successBonusCash * 2 + luckExtra;
+        const soulExtra = hasGamblerSoul ? GAMBLER_SOUL_EXTRA_BONUS : 0;
+        const { streak, streakBonus } = this.awardHazardStreakBonus(player);
+        const rewardCash = hz.successBonusCash * 2 + luckExtra + soulExtra + streakBonus;
         player.cash += rewardCash;
         const prevPos = player.position;
         const nextIdx = this.advanceStepsOnBoard(prevPos, 1);
@@ -2620,10 +3118,13 @@ export class GameEngine {
           kind: 'gamble_win',
           heroEmoji: '🎲',
           title: `搏命硬闯奇迹生还！`,
-          subtitle: `生死骰掷出 ${roll} 点（≥${minRoll}），徒手杀出【${hz.title}】！`,
+          subtitle: `生死骰掷出 ${roll} 点（≥${minRoll}${hasGamblerSoul ? ' · 含赌徒之魂+1' : ''}），徒手杀出【${hz.title}】！`,
           badgeText: '赌骰大胜',
           chips: [
             { label: `双倍赏金 +${rewardCash}金`, tone: 'gold' },
+            ...(streak >= 2 && streakBonus > 0
+              ? [{ label: `🔥 ${streak}连击 +${streakBonus}金`, tone: 'gold' as const }]
+              : []),
             { label: `乘势前冲 1 格 (#${nextIdx})`, tone: 'good' },
           ],
         });
@@ -2642,15 +3143,23 @@ export class GameEngine {
       }
 
       // 搏命失败
+      player.hazardStreak = 0;
       player.stats.hazardsFailed += 1;
       if (player.pushLuckActive) {
         player.cash = Math.max(0, player.cash - PUSH_LUCK_FAIL_PENALTY_CASH);
       }
       this.pushLog(
         'bad',
-        `🎲 ${player.avatar} ${player.name} 搏命硬闯【${hz.title}】仅掷出 ${roll} 点（需≥${minRoll}），惨遭重创！`
+        `🎲 ${player.avatar} ${player.name} 搏命硬闯【${hz.title}】仅掷出 ${roll} 点（需≥${minRoll}${gambleNearMiss ? '，差之毫厘只差1点！' : ''}），惨遭重创！`
       );
-      this.applyHazardFailure(player, pending.nodeIndex, hz, `搏命仅掷 ${roll} 点（需≥${minRoll}）`);
+      this.applyHazardFailure(
+        player,
+        pending.nodeIndex,
+        hz,
+        gambleNearMiss
+          ? `差之毫厘！掷出 ${roll} 点仅差 1 点（需≥${minRoll}）`
+          : `搏命仅掷 ${roll} 点（需≥${minRoll}）`
+      );
       return { ok: true };
     }
 
@@ -2664,20 +3173,25 @@ export class GameEngine {
       }
       const progressRatio = this.getProgressRank(pending.nodeIndex) / Math.max(1, this.state.finishIndex);
       const req = computeBribeRequirement(hz.dangerLevel, progressRatio);
-      if (player.cash < req.cashCost) {
+      const isShadowMerchant = player.blessingId === 'shadow_merchant';
+      const finalBribeCost = isShadowMerchant
+        ? Math.round(req.cashCost * SHADOW_MERCHANT_BRIBE_DISCOUNT)
+        : req.cashCost;
+      if (player.cash < finalBribeCost) {
         return {
           ok: false,
-          error: `${req.tierLabel}破财买命需 ${req.cashCost} 金币（当前仅 ${player.cash} 金）`,
+          error: `${req.tierLabel}破财买命需 ${finalBribeCost} 金币（当前仅 ${player.cash} 金）`,
         };
       }
       if (req.requireDropItem && player.inventory.length === 0 && player.tacticCards.length === 0) {
         return {
           ok: false,
-          error: `${req.tierLabel}买命除支付 ${req.cashCost} 金外，还必须同时丢弃 1 件装备（当前无装备可弃）`,
+          error: `${req.tierLabel}买命除支付 ${finalBribeCost} 金外，还必须同时丢弃 1 件装备（当前无装备可弃）`,
         };
       }
 
-      player.cash -= req.cashCost;
+      player.cash -= finalBribeCost;
+      player.hazardStreak = 0;
       let dropDesc = '';
       let droppedTag: string | null = null;
       if (req.requireDropItem) {
@@ -2703,17 +3217,17 @@ export class GameEngine {
         kind: 'bribe_escape',
         heroEmoji: '💸',
         title: `破财买命 · 勉强保住前线`,
-        subtitle: `遭遇【${hz.title}】花费 ${req.cashCost} 金${dropDesc}，免于遣返原点`,
+        subtitle: `遭遇【${hz.title}】花费 ${finalBribeCost} 金${isShadowMerchant ? '（暗影商贩7折）' : ''}${dropDesc}，免于遣返原点`,
         badgeText: req.tierLabel,
         chips: [
-          { label: `-${req.cashCost} 金币`, tone: 'bad' },
+          { label: `-${finalBribeCost} 金币`, tone: 'bad' },
           ...(droppedTag ? [{ label: droppedTag, tone: 'bad' as const }] : []),
           { label: `后退 ${req.retreatSteps} 格 (#${toIndex})`, tone: 'neutral' },
         ],
       });
       this.pushLog(
         'bad',
-        `💸 ${player.avatar} ${player.name} 在【${hz.title}】触发「${req.tierLabel}」破财买命：付出 ${req.cashCost} 金${dropDesc}，退至 #${toIndex}。`
+        `💸 ${player.avatar} ${player.name} 在【${hz.title}】触发「${req.tierLabel}」破财买命：付出 ${finalBribeCost} 金${dropDesc}，退至 #${toIndex}。`
       );
       this.advanceTurn();
       return { ok: true };
@@ -2721,6 +3235,7 @@ export class GameEngine {
 
     // 4. 认栽承受失败惩罚
     this.state.pendingAction = null;
+    player.hazardStreak = 0;
     player.stats.hazardsFailed += 1;
     if (player.pushLuckActive) {
       player.cash = Math.max(0, player.cash - PUSH_LUCK_FAIL_PENALTY_CASH);
@@ -2844,8 +3359,16 @@ export class GameEngine {
     }
 
     // 正式击飞回原点（0号格）
+    const lostRank = this.getProgressRank(nodeIndex);
     player.position = 0;
     player.stats.returnedToStartCount += 1;
+    if (this.state.config.enableComebackMechanics && lostRank >= REVENGE_MIN_PROGRESS_RANK) {
+      player.revengeTurns = REVENGE_TURNS_GRANTED;
+      this.pushLog(
+        'good',
+        `⚡ ${player.avatar} ${player.name} 惨遭击飞回原点，激活「复仇疾行」：接下来 ${REVENGE_TURNS_GRANTED} 回合掷骰自动 +${REVENGE_BONUS_STEPS} 步！`
+      );
+    }
     this.emitFlight('return_start', player.id, nodeIndex, 0, '💥 击飞回原点！');
     const payout = this.triggerInsuranceIfOwned(player, hz.title);
     this.grantRestartSubsidyAndShop(player, hz.title, payout, failNote);
@@ -2919,40 +3442,110 @@ export class GameEngine {
     this.refreshDeadline();
   }
 
-  /** 结算星象奇遇格 */
+  /** 玩家或 AI 点击开启奇遇转盘并结算抽中的星象事件 */
+  private handleSpinFate(playerId: string): EngineResult {
+    if (
+      this.state.phase !== 'FATE_DECISION' ||
+      this.state.pendingAction?.type !== 'FATE_DECISION'
+    ) {
+      return { ok: false, error: '当前不在奇遇转盘抽奖阶段' };
+    }
+    const pending = this.state.pendingAction;
+    if (pending.playerId !== playerId) {
+      return { ok: false, error: '当前不是你的奇遇转盘操作权' };
+    }
+    const player = this.getPlayer(playerId);
+    if (!player) return { ok: false, error: '玩家不存在' };
+
+    this.state.pendingAction = null;
+    this.resolveFateNode(player, pending.nodeIndex, pending.chainDepth);
+    return { ok: true };
+  }
+
+  /** 结算星象奇遇格（同步广播全员可见的转盘演出数据） */
   private resolveFateNode(player: PlayerState, nodeIndex: number, chainDepth: number): void {
-    const ev = FATE_EVENTS[Math.floor(this.rng() * FATE_EVENTS.length)];
+    const ev = pickWeightedFateEvent(this.rng);
     const finishIndex = this.state.finishIndex;
+    const category = getFateCategory(ev.effectKind);
+    let outcomeSummary = '星象降临';
+    let outcomeTone: 'good' | 'bad' | 'gold' | 'neutral' = 'gold';
+    let reachedFinishReason: string | null = null;
+    let chainNextNode: number | null = null;
+    let openMobileShop = false;
+    let pendingReplacement: PendingItemReplacement | null = null;
 
     switch (ev.effectKind) {
       case 'gain_cash': {
         player.cash += ev.value;
+        outcomeSummary = `+${ev.value} 金币`;
+        outcomeTone = 'gold';
         this.pushLog('good', `${player.avatar} ${player.name} 触发奇遇【${ev.emoji} ${ev.title}】，+${ev.value} 金币！`);
         break;
       }
       case 'all_gain_cash': {
         for (const p of this.state.players) p.cash += ev.value;
+        outcomeSummary = `全员 +${ev.value} 金币`;
+        outcomeTone = 'gold';
         this.pushLog('good', `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，全场每人 +${ev.value} 金币！`);
+        break;
+      }
+      case 'progress_cash': {
+        const rank = Math.round(this.getProgressRank(nodeIndex));
+        const reward = ev.value + rank * 3;
+        player.cash += reward;
+        outcomeSummary = `掘金暴击 +${reward} 金`;
+        outcomeTone = 'gold';
+        this.pushLog('good', `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，按进度斩获 ${reward} 金币！`);
+        break;
+      }
+      case 'generous_cash': {
+        player.cash += ev.value;
+        const aid = ev.bonusCash ?? 100;
+        const others = this.state.players
+          .filter((p) => p.id !== player.id && !p.finishedAtFinish)
+          .sort((a, b) => this.getProgressRank(a.position) - this.getProgressRank(b.position));
+        const lastPlayer = others[0];
+        if (lastPlayer) {
+          lastPlayer.cash += aid;
+          outcomeSummary = `你 +${ev.value} 金 · ${lastPlayer.name} +${aid} 金`;
+          this.pushLog(
+            'good',
+            `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，独得 ${ev.value} 金，并接济垫底的 ${lastPlayer.name} +${aid} 金！`
+          );
+        } else {
+          outcomeSummary = `+${ev.value} 金币`;
+          this.pushLog('good', `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，收获 ${ev.value} 金币！`);
+        }
+        outcomeTone = 'gold';
         break;
       }
       case 'advance_steps': {
         const to = this.advanceStepsOnBoard(nodeIndex, ev.value);
         player.position = to;
+        const extraCash = ev.bonusCash ?? 0;
+        if (extraCash > 0) player.cash += extraCash;
+        outcomeSummary =
+          extraCash > 0
+            ? `前进 +${ev.value} 格 (#${to}) · +${extraCash} 金`
+            : `前进 +${ev.value} 格 (#${to})`;
+        outcomeTone = 'good';
         this.emitFlight('shortcut_up', player.id, nodeIndex, to, `${ev.emoji} 顺风前进 +${ev.value}`);
-        this.pushLog('good', `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，推进至第 ${to} 格！`);
+        this.pushLog(
+          'good',
+          `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，推进至第 ${to} 格${extraCash > 0 ? `并拾获 ${extraCash} 金` : ''}！`
+        );
         if (to === finishIndex) {
-          this.handlePlayerReachFinish(player, `借助奇遇【${ev.title}】顺风冲线！`);
-          return;
-        }
-        if (this.state.config.chainTrigger && chainDepth < MAX_CHAIN_DEPTH) {
-          this.resolveLandingNode(player, to, chainDepth + 1);
-          return;
+          reachedFinishReason = `借助奇遇【${ev.title}】顺风冲线！`;
+        } else if (this.state.config.chainTrigger && chainDepth < MAX_CHAIN_DEPTH) {
+          chainNextNode = to;
         }
         break;
       }
       case 'retreat_steps': {
         const to = this.stepBackwardFrom(nodeIndex, ev.value);
         player.position = to;
+        outcomeSummary = `被迫后退 ${ev.value} 格 (#${to})`;
+        outcomeTone = 'bad';
         this.emitFlight('slide_down', player.id, nodeIndex, to, `${ev.emoji} 迷途退 ${ev.value} 格`);
         this.pushLog('bad', `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，退至第 ${to} 格。`);
         break;
@@ -2960,18 +3553,33 @@ export class GameEngine {
       case 'free_random_item': {
         const defenseItems = SHOP_ITEMS.filter((it) => it.category === 'defense');
         const gift = defenseItems[Math.floor(this.rng() * defenseItems.length)];
-        if (player.inventory.length < this.state.config.inventoryLimit) {
-          player.inventory.push({
-            instanceId: randomUUID(),
-            itemId: gift.id,
-            durability: gift.maxDurability,
-            maxDurability: gift.maxDurability,
-            acquiredRound: this.state.round,
-          });
+        const newItem: OwnedItem = {
+          instanceId: randomUUID(),
+          itemId: gift.id,
+          durability: gift.maxDurability,
+          maxDurability: gift.maxDurability,
+          acquiredRound: this.state.round,
+        };
+        const overflowReason = this.getSlotOverflowReason(player, gift.id);
+        if (!overflowReason) {
+          player.inventory.push(newItem);
+          outcomeSummary = `白嫖 ${gift.emoji} ${gift.name}`;
+          outcomeTone = 'good';
           this.pushLog('good', `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，白嫖【${gift.emoji} ${gift.name}】！`);
         } else {
-          player.cash += 160;
-          this.pushLog('good', `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，包满折现 160 金币！`);
+          pendingReplacement = {
+            playerId: player.id,
+            incomingItem: newItem,
+            slotKind: 'bag',
+            reason: overflowReason,
+            sourceTitle: ev.title,
+            sourceEmoji: ev.emoji,
+            sourceDetail: `拾获【${gift.emoji} ${gift.name}】，可选择丢弃旧装备替换或折现 160 金`,
+            fallbackCash: 160,
+          };
+          outcomeSummary = `拾获 ${gift.emoji} ${gift.name}（待选替换）`;
+          outcomeTone = 'good';
+          this.pushLog('good', `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，拾获【${gift.emoji} ${gift.name}】（栏位已满待选替换）！`);
         }
         break;
       }
@@ -2984,11 +3592,65 @@ export class GameEngine {
           }
         }
         if (repaired > 0) {
+          outcomeSummary = `修复 ${repaired} 件防具耐久`;
+          outcomeTone = 'good';
           this.pushLog('good', `${player.avatar} ${player.name} 遇到【${ev.emoji} ${ev.title}】，修复了 ${repaired} 件装备耐久！`);
         } else {
           player.cash += 150;
+          outcomeSummary = '装备完好 · 赠 +150 金';
+          outcomeTone = 'gold';
           this.pushLog('good', `${player.avatar} ${player.name} 遇到【${ev.emoji} ${ev.title}】，装备全满赠 150 金币！`);
         }
+        break;
+      }
+      case 'free_random_tactic': {
+        const tacticPool = SHOP_ITEMS.filter(
+          (it) =>
+            it.slotKind === 'tactic' &&
+            (this.state.config.enableSabotageItems || it.category !== 'sabotage')
+        );
+        const gift = tacticPool[Math.floor(this.rng() * tacticPool.length)];
+        if (gift) {
+          const newCard: OwnedItem = {
+            instanceId: randomUUID(),
+            itemId: gift.id,
+            durability: gift.maxDurability,
+            maxDurability: gift.maxDurability,
+            acquiredRound: this.state.round,
+          };
+          if (player.tacticCards.length < TACTIC_SLOT_LIMIT) {
+            player.tacticCards.push(newCard);
+            outcomeSummary = `获赠战术卡 ${gift.emoji} ${gift.name}`;
+            outcomeTone = 'good';
+            this.pushLog('good', `${player.avatar} ${player.name} 拆开【${ev.emoji} ${ev.title}】，获赠【${gift.emoji} ${gift.name}】！`);
+          } else {
+            pendingReplacement = {
+              playerId: player.id,
+              incomingItem: newCard,
+              slotKind: 'tactic',
+              reason: 'tactic_full',
+              sourceTitle: ev.title,
+              sourceEmoji: ev.emoji,
+              sourceDetail: `开出战术卡【${gift.emoji} ${gift.name}】，战术卡槽已满`,
+              fallbackCash: 180,
+            };
+            outcomeSummary = `开出 ${gift.emoji} ${gift.name}（待选替换）`;
+            outcomeTone = 'good';
+            this.pushLog('good', `${player.avatar} ${player.name} 拆开【${ev.emoji} ${ev.title}】，开出【${gift.emoji} ${gift.name}】（槽满待选替换）！`);
+          }
+        } else {
+          player.cash += 180;
+          outcomeSummary = '折现 +180 金';
+          outcomeTone = 'gold';
+          this.pushLog('good', `${player.avatar} ${player.name} 拆开【${ev.emoji} ${ev.title}】，折现 180 金！`);
+        }
+        break;
+      }
+      case 'open_mobile_shop': {
+        openMobileShop = true;
+        outcomeSummary = '原地开启免溢价游商特卖车';
+        outcomeTone = 'good';
+        this.pushLog('good', `${player.avatar} ${player.name} 偶遇【${ev.emoji} ${ev.title}】，可原地免溢价采购装备！`);
         break;
       }
       case 'tax_richest_to_self': {
@@ -2999,12 +3661,16 @@ export class GameEngine {
           const amount = Math.min(richest.cash, ev.value);
           richest.cash -= amount;
           player.cash += amount;
+          outcomeSummary = `向 ${richest.name} 征收 +${amount} 金`;
+          outcomeTone = 'gold';
           this.pushLog(
             'sabotage',
             `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，从首富 ${richest.name} 处征收 ${amount} 金！`
           );
         } else {
           player.cash += 120;
+          outcomeSummary = '星象补助 +120 金';
+          outcomeTone = 'gold';
         }
         break;
       }
@@ -3016,12 +3682,333 @@ export class GameEngine {
           const amount = Math.min(leader.cash, ev.value);
           leader.cash -= amount;
           player.cash += amount;
+          outcomeSummary = `向领跑者 ${leader.name} 收税 +${amount} 金`;
+          outcomeTone = 'gold';
           this.pushLog(
             'sabotage',
             `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，向领跑者 ${leader.name} 收税 ${amount} 金！`
           );
         } else {
           player.cash += 120;
+          outcomeSummary = '星象补助 +120 金';
+          outcomeTone = 'gold';
+        }
+        break;
+      }
+      case 'web_ahead_enemies': {
+        const myRank = this.getProgressRank(player.position);
+        const aheadEnemies = this.state.players.filter(
+          (p) =>
+            p.id !== player.id &&
+            !p.finishedAtFinish &&
+            !this.areTeammates(player, p) &&
+            this.getProgressRank(p.position) > myRank
+        );
+        if (aheadEnemies.length > 0) {
+          const cap = Math.max(1, ev.value || WEB_BOLA_STEP_CAP);
+          for (const enemy of aheadEnemies) {
+            enemy.debuffs.slowCap = Math.min(enemy.debuffs.slowCap ?? cap, cap);
+          }
+          outcomeSummary = `${aheadEnemies.length} 名领跑对手被蛛网限 ${cap} 步`;
+          outcomeTone = 'good';
+          this.pushLog(
+            'sabotage',
+            `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，${aheadEnemies.map((e) => e.name).join('、')} 下回合移动上限封顶 ${cap} 步！`
+          );
+        } else {
+          const reward = ev.bonusCash ?? 150;
+          player.cash += reward;
+          outcomeSummary = `稳居第一 · 获赠 +${reward} 金`;
+          outcomeTone = 'gold';
+          this.pushLog('good', `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，已是领跑者改获 ${reward} 金！`);
+        }
+        break;
+      }
+      case 'drop_banana_leader': {
+        const enemies = this.state.players
+          .filter((p) => p.id !== player.id && !p.finishedAtFinish && !this.areTeammates(player, p))
+          .sort((a, b) => this.getProgressRank(b.position) - this.getProgressRank(a.position));
+        const leader = enemies[0];
+        let placedIdx: number | null = null;
+        if (leader) {
+          for (const step of [2, 1, 3]) {
+            const candIdx = this.advanceStepsOnBoard(leader.position, step);
+            const candNode = this.state.nodes[candIdx];
+            if (
+              candNode &&
+              candNode.type !== 'start' &&
+              candNode.type !== 'finish' &&
+              !candNode.trap
+            ) {
+              candNode.trap = {
+                itemId: 'item_banana_trap',
+                ownerId: player.id,
+                ownerName: player.name,
+              };
+              placedIdx = candIdx;
+              break;
+            }
+          }
+        }
+        if (leader && placedIdx !== null) {
+          outcomeSummary = `在 ${leader.name} 前方 #${placedIdx} 埋下香蕉皮`;
+          outcomeTone = 'good';
+          this.pushLog(
+            'sabotage',
+            `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，在领跑者 ${leader.name} 前方 #${placedIdx} 格埋下香蕉皮！`
+          );
+        } else if (leader && leader.cash > 0) {
+          const amount = Math.min(leader.cash, ev.value);
+          leader.cash -= amount;
+          player.cash += amount;
+          outcomeSummary = `无空位 · 抢走 ${leader.name} +${amount} 金`;
+          outcomeTone = 'gold';
+          this.pushLog(
+            'sabotage',
+            `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，改为从 ${leader.name} 处抢走 ${amount} 金！`
+          );
+        } else {
+          player.cash += ev.value;
+          outcomeSummary = `星象补助 +${ev.value} 金`;
+          outcomeTone = 'gold';
+        }
+        break;
+      }
+      case 'grant_double_dice': {
+        player.pendingNextTurnBuffs = { ...(player.pendingNextTurnBuffs ?? {}), doubleDice: true };
+        outcomeSummary = '下回合免费双骰冲刺 (2~12步)';
+        outcomeTone = 'good';
+        this.pushLog('good', `${player.avatar} ${player.name} 获得【${ev.emoji} ${ev.title}】，下回合自动激活双骰冲刺！`);
+        break;
+      }
+      case 'grant_glide_skip': {
+        player.pendingNextTurnBuffs = { ...(player.pendingNextTurnBuffs ?? {}), glideSkip: true };
+        outcomeSummary = '下回合免费羽翼滑翔护身';
+        outcomeTone = 'good';
+        this.pushLog('good', `${player.avatar} ${player.name} 获得【${ev.emoji} ${ev.title}】，下回合遇危机或滑梯自动滑翔越过！`);
+        break;
+      }
+      case 'grant_streak_boost': {
+        const extraCash = ev.bonusCash ?? 100;
+        player.cash += extraCash;
+        if (this.state.config.enableComebackMechanics) {
+          player.hazardStreak = (player.hazardStreak ?? 0) + ev.value;
+          outcomeSummary = `连击 +${ev.value} (当前×${player.hazardStreak}) · +${extraCash} 金`;
+          this.pushLog(
+            'good',
+            `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，危机连击升至 ×${player.hazardStreak} 并获 ${extraCash} 金！`
+          );
+        } else {
+          player.cash += 80;
+          outcomeSummary = `战意赏金 +${extraCash + 80} 金`;
+          this.pushLog(
+            'good',
+            `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，获赠 ${extraCash + 80} 金！`
+          );
+        }
+        outcomeTone = 'gold';
+        break;
+      }
+      case 'free_omni_kit': {
+        const omniDef = SHOP_ITEM_MAP['item_omni_kit'];
+        const fallback = ev.bonusCash ?? 240;
+        if (omniDef) {
+          const newOmni: OwnedItem = {
+            instanceId: randomUUID(),
+            itemId: omniDef.id,
+            durability: omniDef.maxDurability,
+            maxDurability: omniDef.maxDurability,
+            acquiredRound: this.state.round,
+          };
+          const overflowReason = this.getSlotOverflowReason(player, omniDef.id);
+          if (!overflowReason) {
+            player.inventory.push(newOmni);
+            outcomeSummary = `获赠 ${omniDef.emoji} ${omniDef.name}`;
+            outcomeTone = 'good';
+            this.pushLog('good', `${player.avatar} ${player.name} 获得【${ev.emoji} ${ev.title}】，白嫖 1 个万能炼金应急包！`);
+          } else {
+            pendingReplacement = {
+              playerId: player.id,
+              incomingItem: newOmni,
+              slotKind: 'bag',
+              reason: overflowReason,
+              sourceTitle: ev.title,
+              sourceEmoji: ev.emoji,
+              sourceDetail: `获赠【${omniDef.emoji} ${omniDef.name}】，行囊已满`,
+              fallbackCash: fallback,
+            };
+            outcomeSummary = `获赠 ${omniDef.emoji} 万能包（待选替换）`;
+            outcomeTone = 'good';
+            this.pushLog('good', `${player.avatar} ${player.name} 获得【${ev.emoji} ${ev.title}】，行囊已满可选择替换旧装备或折现 ${fallback} 金！`);
+          }
+        } else {
+          player.cash += fallback;
+          outcomeSummary = `折现 +${fallback} 金`;
+          outcomeTone = 'gold';
+          this.pushLog('good', `${player.avatar} ${player.name} 获得【${ev.emoji} ${ev.title}】，折现 ${fallback} 金！`);
+        }
+        break;
+      }
+      case 'gamble_wheel': {
+        const win = this.rng() >= 0.5;
+        if (win) {
+          player.cash += ev.value;
+          outcomeSummary = `欧皇暴富 +${ev.value} 金！`;
+          outcomeTone = 'gold';
+          this.pushLog('good', `${player.avatar} ${player.name} 在【${ev.emoji} ${ev.title}】中押中头奖，暴富 +${ev.value} 金！`);
+        } else {
+          const loss = Math.min(player.cash, ev.bonusCash ?? 120);
+          player.cash -= loss;
+          outcomeSummary = `手气翻车 -${loss} 金`;
+          outcomeTone = 'bad';
+          this.pushLog('bad', `${player.avatar} ${player.name} 在【${ev.emoji} ${ev.title}】中惨遭反噬，破财 -${loss} 金！`);
+        }
+        break;
+      }
+      case 'robin_hood_balance': {
+        const commission = ev.bonusCash ?? 100;
+        player.cash += commission;
+        const sortedByCash = [...this.state.players].sort((a, b) => b.cash - a.cash);
+        const richest = sortedByCash[0];
+        const poorest = sortedByCash[sortedByCash.length - 1];
+        if (richest && poorest && richest.id !== poorest.id && richest.cash > 0) {
+          const transfer = Math.min(richest.cash, ev.value);
+          richest.cash -= transfer;
+          poorest.cash += transfer;
+          outcomeSummary = `${richest.name}→${poorest.name} ${transfer}金 · 你抽成+${commission}金`;
+          outcomeTone = 'gold';
+          this.pushLog(
+            'sabotage',
+            `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，首富 ${richest.name} 向 ${poorest.name} 转交 ${transfer} 金，${player.name} 抽成 +${commission} 金！`
+          );
+        } else {
+          outcomeSummary = `见证抽成 +${commission} 金`;
+          outcomeTone = 'gold';
+        }
+        break;
+      }
+      case 'magnet_steal_item': {
+        const candidates = this.state.players.filter(
+          (p) =>
+            p.id !== player.id &&
+            !this.areTeammates(player, p) &&
+            (p.inventory.length > 0 || p.tacticCards.length > 0)
+        );
+        const victim =
+          candidates.length > 0 ? candidates[Math.floor(this.rng() * candidates.length)] : null;
+        if (victim) {
+          if (this.tryBlockSabotageWithDoll(victim, player, '秘境磁铁')) {
+            outcomeSummary = `${victim.name} 替身秘偶挡下磁铁`;
+            outcomeTone = 'neutral';
+          } else {
+            const stealFromBag =
+              victim.inventory.length > 0 &&
+              (victim.tacticCards.length === 0 || this.rng() < 0.65);
+            if (stealFromBag) {
+              const idx = Math.floor(this.rng() * victim.inventory.length);
+              const [stolen] = victim.inventory.splice(idx, 1);
+              delete stolen.boughtThisShopPrice;
+              delete stolen.offerId;
+              const def = SHOP_ITEM_MAP[stolen.itemId];
+              const overflowReason = this.getSlotOverflowReason(player, stolen.itemId);
+              if (!overflowReason) {
+                player.inventory.push(stolen);
+                outcomeSummary = `顺走 ${victim.name} 的 ${def?.emoji ?? ''}${def?.name ?? '防具'}`;
+              } else {
+                const cashVal = Math.round((def?.price ?? 200) * 0.7);
+                pendingReplacement = {
+                  playerId: player.id,
+                  incomingItem: stolen,
+                  slotKind: 'bag',
+                  reason: overflowReason,
+                  sourceTitle: ev.title,
+                  sourceEmoji: ev.emoji,
+                  sourceDetail: `从 ${victim.name} 处吸走【${def?.emoji ?? '🎒'} ${def?.name ?? '装备'}】`,
+                  fallbackCash: cashVal,
+                };
+                outcomeSummary = `吸走 ${victim.name} 的 ${def?.emoji ?? ''}${def?.name ?? '装备'}（待选替换）`;
+              }
+              outcomeTone = 'good';
+              this.pushLog(
+                'sabotage',
+                `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，从 ${victim.name} 处吸走了【${def?.name ?? '装备'}】！`
+              );
+            } else {
+              const idx = Math.floor(this.rng() * victim.tacticCards.length);
+              const [stolen] = victim.tacticCards.splice(idx, 1);
+              delete stolen.boughtThisShopPrice;
+              delete stolen.offerId;
+              const def = SHOP_ITEM_MAP[stolen.itemId];
+              if (player.tacticCards.length < TACTIC_SLOT_LIMIT) {
+                player.tacticCards.push(stolen);
+                outcomeSummary = `顺走 ${victim.name} 的 ${def?.emoji ?? ''}${def?.name ?? '战术卡'}`;
+              } else {
+                const cashVal = Math.round((def?.price ?? 200) * 0.7);
+                pendingReplacement = {
+                  playerId: player.id,
+                  incomingItem: stolen,
+                  slotKind: 'tactic',
+                  reason: 'tactic_full',
+                  sourceTitle: ev.title,
+                  sourceEmoji: ev.emoji,
+                  sourceDetail: `从 ${victim.name} 处吸走【${def?.emoji ?? '⚡'} ${def?.name ?? '战术卡'}】`,
+                  fallbackCash: cashVal,
+                };
+                outcomeSummary = `吸走 ${victim.name} 的 ${def?.emoji ?? ''}${def?.name ?? '战术卡'}（待选替换）`;
+              }
+              outcomeTone = 'good';
+              this.pushLog(
+                'sabotage',
+                `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，从 ${victim.name} 处吸走了【${def?.name ?? '战术卡'}】！`
+              );
+            }
+          }
+        } else {
+          player.cash += ev.value;
+          outcomeSummary = `全场空包 · 磁铁寻宝 +${ev.value} 金`;
+          outcomeTone = 'gold';
+          this.pushLog('good', `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，吸来古金币 +${ev.value} 金！`);
+        }
+        break;
+      }
+      case 'random_lightning_push': {
+        const enemies = this.state.players.filter(
+          (p) => p.id !== player.id && !p.finishedAtFinish && !this.areTeammates(player, p)
+        );
+        const victim =
+          enemies.length > 0 ? enemies[Math.floor(this.rng() * enemies.length)] : null;
+        if (victim) {
+          if (this.tryBlockSabotageWithDoll(victim, player, '随机天雷点名')) {
+            outcomeSummary = `${victim.name} 替身秘偶挡下天雷`;
+            outcomeTone = 'neutral';
+          } else {
+            const fromIdx = victim.position;
+            const toIdx = this.stepBackwardFrom(fromIdx, ev.value);
+            victim.position = toIdx;
+            if (toIdx !== fromIdx) {
+              this.emitFlight(
+                'slide_down',
+                victim.id,
+                fromIdx,
+                toIdx,
+                `⚡ 天雷劈退 ${ev.value} 格`
+              );
+            }
+            const bounty = this.awardLeaderBountyIfHit(player, victim, '随机天雷点名');
+            outcomeSummary =
+              bounty > 0
+                ? `劈退 ${victim.name} ${ev.value} 格 · 悬赏 +${bounty} 金`
+                : `天雷劈退 ${victim.name} ${ev.value} 格 (#${toIdx})`;
+            outcomeTone = 'good';
+            this.pushLog(
+              'sabotage',
+              `${player.avatar} ${player.name} 触发【${ev.emoji} ${ev.title}】，九霄落雷将 ${victim.name} 劈退至第 ${toIdx} 格！`
+            );
+          }
+        } else {
+          player.cash += 140;
+          outcomeSummary = '天雷落空 · 获 +140 金';
+          outcomeTone = 'gold';
         }
         break;
       }
@@ -3044,6 +4031,8 @@ export class GameEngine {
           const leaderOld = swappableLeader.position;
           player.position = leaderOld;
           swappableLeader.position = myOld;
+          outcomeSummary = `与 ${swappableLeader.name} 互换位置 (#${myOld}⇄#${leaderOld})`;
+          outcomeTone = 'good';
           this.emitFlight(
             'swap',
             player.id,
@@ -3077,6 +4066,8 @@ export class GameEngine {
               }
               if (to !== myOld) {
                 player.position = to;
+                outcomeSummary = `星光前冲追赶 +${chaseSteps} 格 (#${to})`;
+                outcomeTone = 'good';
                 this.emitFlight(
                   'shortcut_up',
                   player.id,
@@ -3090,6 +4081,8 @@ export class GameEngine {
                 );
               } else {
                 player.cash += 200;
+                outcomeSummary = '星阵赐福 +200 金';
+                outcomeTone = 'gold';
                 this.pushLog(
                   'good',
                   `${player.avatar} ${player.name} 触发【🌌 星辰移位奇迹】，星阵赐福 200 金币！`
@@ -3097,6 +4090,8 @@ export class GameEngine {
               }
             } else {
               player.cash += 200;
+              outcomeSummary = '星阵赐福 +200 金';
+              outcomeTone = 'gold';
               this.pushLog(
                 'good',
                 `${player.avatar} ${player.name} 已临近终点保护区，星阵赐福 200 金币！`
@@ -3104,6 +4099,8 @@ export class GameEngine {
             }
           } else {
             player.cash += 200;
+            outcomeSummary = '领跑赐福 +200 金';
+            outcomeTone = 'gold';
             this.pushLog(
               'good',
               `${player.avatar} ${player.name} 已是领跑者，星阵额外赐福 200 金币！`
@@ -3114,15 +4111,56 @@ export class GameEngine {
       }
     }
 
-    this.emitEventCard(player, {
-      kind: 'fate',
-      heroEmoji: ev.emoji,
-      title: `星象奇遇 · ${ev.title}`,
-      subtitle: ev.description,
-      badgeText: '秘境奇遇',
-      chips: [{ label: '星象降临', tone: 'gold' }],
-    });
+    // 发射全员可见的奇遇转盘抽奖演出（先大类旋转，再揭晓具体奇遇结果）
+    this.state.lastFateSpin = {
+      seq: this.nextSeq(),
+      playerId: player.id,
+      playerName: player.name,
+      playerAvatar: player.avatar,
+      playerAvatarImage: player.avatarImage ?? null,
+      playerColor: player.color,
+      nodeIndex,
+      category,
+      eventId: ev.id,
+      eventTitle: ev.title,
+      eventEmoji: ev.emoji,
+      eventDescription: ev.description,
+      eventRarity: ev.rarity,
+      outcomeSummary,
+      outcomeTone,
+    };
     this.emitBroadcast('info', `${ev.emoji} ${ev.title}`, `${player.name}：${ev.description}`);
+
+    if (openMobileShop) {
+      player.freeRefreshUsedInShop = false;
+      this.state.phase = 'PASSING_SHOP';
+      this.state.pendingAction = {
+        type: 'PASSING_SHOP',
+        playerId: player.id,
+        shopNodeIndex: nodeIndex,
+        remainingSteps: 0,
+        reason: 'land',
+        markupRate: 1,
+        offers: this.generateShopOffers(player, 1, false),
+        refreshesLeft: SHOP_MAX_REFRESHES,
+      };
+      this.refreshDeadline();
+      return;
+    }
+
+    if (pendingReplacement) {
+      this.enterItemReplaceDecision([pendingReplacement], { kind: 'advance_turn' });
+      return;
+    }
+
+    if (reachedFinishReason) {
+      this.handlePlayerReachFinish(player, reachedFinishReason);
+      return;
+    }
+    if (chainNextNode !== null) {
+      this.resolveLandingNode(player, chainNextNode, chainDepth + 1);
+      return;
+    }
     this.advanceTurn();
   }
 
@@ -3161,7 +4199,17 @@ export class GameEngine {
     this.state.currentPlayerIndex = nextIdx;
     const nextPlayer = this.getCurrentPlayer();
     nextPlayer.usedActiveThisTurn = false;
+    nextPlayer.freeRefreshUsedInShop = false;
     nextPlayer.activeRollBuffs = {};
+    if (nextPlayer.pendingNextTurnBuffs) {
+      if (nextPlayer.pendingNextTurnBuffs.doubleDice) {
+        nextPlayer.activeRollBuffs.doubleDice = true;
+      }
+      if (nextPlayer.pendingNextTurnBuffs.glideSkip) {
+        nextPlayer.activeRollBuffs.glideSkip = true;
+      }
+      delete nextPlayer.pendingNextTurnBuffs;
+    }
     delete nextPlayer.pushLuckActive;
     delete nextPlayer.usedPushLuckThisTurn;
 

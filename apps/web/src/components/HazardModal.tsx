@@ -1,15 +1,19 @@
 import {
   COLLISION_KICK_STEPS,
   COLLISION_STEAL_CASH,
+  GAMBLER_SOUL_EXTRA_BONUS,
   GAMBLE_SUCCESS_MIN_ROLL,
   HAZARD_EVENT_MAP,
   HAZARD_TAG_META,
+  ITEM_CATEGORY_META,
+  MAX_DEFENSE_EQUIPPED,
   PENALTY_MODE_LABELS,
   PUSH_LUCK_BONUS_CASH,
   PUSH_LUCK_FAIL_PENALTY_CASH,
   RISK_BRANCH_BONUS_MULTIPLIER,
   RISK_BRANCH_DURABILITY_COST,
   RISK_BRANCH_FORBID_BRIBE,
+  SHADOW_MERCHANT_BRIBE_DISCOUNT,
   SHOP_ITEM_MAP,
   TACTIC_SLOT_LIMIT,
   TEAM_ALLY_MEET_INSPIRE_CASH,
@@ -31,6 +35,7 @@ import {
 import {
   AlertTriangle,
   Anchor,
+  ArrowLeftRight,
   Coins,
   Dices,
   Flame,
@@ -39,6 +44,7 @@ import {
   ShieldCheck,
   Sparkles,
   Swords,
+  Trash2,
   Users,
 } from 'lucide-react';
 import { getDefenseCornerIcon, ItemDefenseBadges } from './ItemDefenseBadges';
@@ -60,6 +66,7 @@ interface HazardModalProps {
     choice: 'boost_roll' | 'grant_cash' | 'transfer_item';
     instanceId?: string;
   }) => void;
+  onResolveItemReplace: (discardInstanceId: string | null) => void;
 }
 
 export function HazardModal({
@@ -72,6 +79,7 @@ export function HazardModal({
   onResolvePushLuck,
   onResolveAllyMeet,
   onResolvePioneerAssist,
+  onResolveItemReplace,
 }: HazardModalProps) {
   // 1. 危机四选一风险博弈弹窗
   if (game.phase === 'HAZARD_DECISION' && game.pendingAction?.type === 'HAZARD_DECISION') {
@@ -100,14 +108,22 @@ export function HazardModal({
       (it) => SHOP_ITEM_MAP[it.itemId]?.passiveKind === 'prevent_return_start'
     );
     const minRoll = GAMBLE_SUCCESS_MIN_ROLL[hz.dangerLevel];
-    const winPct = Math.round(((7 - minRoll) / 6) * 100);
+    const hasGamblerSoul = me.blessingId === 'gambler_soul';
+    const effectiveRawMin = hasGamblerSoul ? Math.max(1, minRoll - 1) : minRoll;
+    const winPct = Math.round(((7 - effectiveRawMin) / 6) * 100);
     const itemBaseBonus = isRiskBranch
       ? Math.round(hz.successBonusCash * RISK_BRANCH_BONUS_MULTIPLIER)
       : hz.successBonusCash;
     const gambleBonus =
-      hz.successBonusCash * 2 + (me.pushLuckActive ? PUSH_LUCK_BONUS_CASH : 0);
+      hz.successBonusCash * 2 +
+      (me.pushLuckActive ? PUSH_LUCK_BONUS_CASH : 0) +
+      (hasGamblerSoul ? GAMBLER_SOUL_EXTRA_BONUS : 0);
 
-    const hasCashBribe = me.cash >= bribeReq.cashCost;
+    const isShadowMerchant = me.blessingId === 'shadow_merchant';
+    const finalBribeCost = isShadowMerchant
+      ? Math.round(bribeReq.cashCost * SHADOW_MERCHANT_BRIBE_DISCOUNT)
+      : bribeReq.cashCost;
+    const hasCashBribe = me.cash >= finalBribeCost;
     const dropItem = me.inventory[0] ?? me.tacticCards[0];
     const dropItemDef = dropItem ? SHOP_ITEM_MAP[dropItem.itemId] : undefined;
     const hasDropItem = !bribeReq.requireDropItem || Boolean(dropItem);
@@ -280,10 +296,11 @@ export function HazardModal({
                 </span>
                 <div>
                   <div className="text-xs font-black text-amber-950 sm:text-sm">
-                    🎲 搏命硬闯（掷出 ≥{minRoll} 点即胜 · {winPct}%）
+                    🎲 搏命硬闯（掷出 ≥{minRoll} 点即胜 · 胜率 {winPct}%
+                    {hasGamblerSoul ? ' · 赌徒之魂+1点' : ''}）
                   </div>
                   <div className="text-[11px] text-amber-800">
-                    成功：双倍赏金 +{gambleBonus}金 + 前冲 1 格！失败：承受惩罚
+                    慢放刹停生死骰！成功：双倍赏金 +{gambleBonus}金 + 前冲 1 格；失败：承受惩罚
                   </div>
                 </div>
               </div>
@@ -313,7 +330,8 @@ export function HazardModal({
                       '🚫 秘境险道禁止破财买命'
                     ) : (
                       <>
-                        💸 破财买命（-{bribeReq.cashCost} 金
+                        💸 破财买命（-{finalBribeCost} 金
+                        {isShadowMerchant ? `·暗影7折(原${bribeReq.cashCost})` : ''}
                         {bribeReq.extraCash > 0 ? `含路段+${bribeReq.extraCash}` : ''}
                         {bribeReq.requireDropItem
                           ? dropItemDef
@@ -328,7 +346,7 @@ export function HazardModal({
                     {bribeForbiddenInBranch
                       ? '险道绝境无路可贿，只能用防具硬扛、搏命赌骰或认栽受罚'
                       : !hasCashBribe
-                      ? `金币不足（${bribeReq.tierLabel}需 ${bribeReq.cashCost} 金）`
+                      ? `金币不足（${bribeReq.tierLabel}需 ${finalBribeCost} 金）`
                       : !hasDropItem
                       ? `${bribeReq.tierLabel}还必须丢弃 1 件装备，当前无装备可弃`
                       : `${bribeReq.tierLabel}：免回原点，但退 ${bribeReq.retreatSteps} 格并承担高额代价`}
@@ -660,6 +678,10 @@ export function HazardModal({
       ...me.tacticCards.map((it) => ({ owned: it, isTactic: true, def: SHOP_ITEM_MAP[it.itemId] })),
     ].filter((x) => Boolean(x.def));
     const bagFull = teammate.inventory.length >= game.config.inventoryLimit;
+    const allyDefenseCount = teammate.inventory.filter(
+      (it) => SHOP_ITEM_MAP[it.itemId]?.category === 'defense'
+    ).length;
+    const allyDefenseFull = allyDefenseCount >= MAX_DEFENSE_EQUIPPED;
     const tacticFull = teammate.tacticCards.length >= TACTIC_SLOT_LIMIT;
 
     return (
@@ -711,14 +733,15 @@ export function HazardModal({
             <div className="space-y-1.5 rounded-xl border border-indigo-200 bg-white p-3">
               <div className="flex items-center gap-1.5 text-xs font-extrabold text-indigo-900">
                 <Gift className="h-4 w-4 text-indigo-600" />
-                🎁 或赠送 1 件装备给队友（防具 {teammate.inventory.length}/{game.config.inventoryLimit} · 战术 {teammate.tacticCards.length}/{TACTIC_SLOT_LIMIT}）
+                🎁 或赠送 1 件装备给队友（行囊 {teammate.inventory.length}/{game.config.inventoryLimit} · 专项 {allyDefenseCount}/{MAX_DEFENSE_EQUIPPED} · 战术 {teammate.tacticCards.length}/{TACTIC_SLOT_LIMIT}）
               </div>
               {myShareItems.length === 0 ? (
                 <p className="py-2 text-center text-[11px] text-stone-400">当前身上没有可赠送的装备</p>
               ) : (
                 <div className="space-y-1.5">
                   {myShareItems.map(({ owned, isTactic, def }) => {
-                    const targetFull = isTactic ? tacticFull : bagFull;
+                    const isDefenseBlocked = !isTactic && def!.category === 'defense' && allyDefenseFull;
+                    const targetFull = isTactic ? tacticFull : bagFull || isDefenseBlocked;
                     return (
                       <button
                         key={owned.instanceId}
@@ -737,7 +760,7 @@ export function HazardModal({
                           {def!.emoji} {def!.name}（耐久 {owned.durability}/{owned.maxDurability}）
                         </span>
                         <span className="shrink-0 rounded bg-indigo-600 px-2 py-0.5 text-[11px] font-bold text-white">
-                          {targetFull ? '队友槽满' : '赠送'}
+                          {isDefenseBlocked ? `专项已满(${MAX_DEFENSE_EQUIPPED}/${MAX_DEFENSE_EQUIPPED})` : targetFull ? '队友槽满' : '赠送'}
                         </span>
                       </button>
                     );
@@ -765,6 +788,10 @@ export function HazardModal({
       ...me.tacticCards.map((it) => ({ owned: it, isTactic: true, def: SHOP_ITEM_MAP[it.itemId] })),
     ].filter((x) => Boolean(x.def));
     const bagFull = teammate.inventory.length >= game.config.inventoryLimit;
+    const allyDefenseCount = teammate.inventory.filter(
+      (it) => SHOP_ITEM_MAP[it.itemId]?.category === 'defense'
+    ).length;
+    const allyDefenseFull = allyDefenseCount >= MAX_DEFENSE_EQUIPPED;
     const tacticFull = teammate.tacticCards.length >= TACTIC_SLOT_LIMIT;
 
     return (
@@ -820,10 +847,11 @@ export function HazardModal({
             {myShareItems.length > 0 && (
               <div className="space-y-1.5 rounded-xl border border-indigo-200 bg-white p-3">
                 <div className="text-xs font-extrabold text-indigo-900">
-                  🎁 远程传送 1 件富余装备给队友：
+                  🎁 远程传送 1 件富余装备给队友（行囊 {teammate.inventory.length}/{game.config.inventoryLimit} · 专项 {allyDefenseCount}/{MAX_DEFENSE_EQUIPPED} · 战术 {teammate.tacticCards.length}/{TACTIC_SLOT_LIMIT}）：
                 </div>
                 {myShareItems.map(({ owned, isTactic, def }) => {
-                  const targetFull = isTactic ? tacticFull : bagFull;
+                  const isDefenseBlocked = !isTactic && def!.category === 'defense' && allyDefenseFull;
+                  const targetFull = isTactic ? tacticFull : bagFull || isDefenseBlocked;
                   return (
                     <button
                       key={owned.instanceId}
@@ -845,13 +873,163 @@ export function HazardModal({
                         {def!.emoji} {def!.name}（耐久 {owned.durability}/{owned.maxDurability}）
                       </span>
                       <span className="shrink-0 rounded bg-indigo-600 px-2 py-0.5 text-[11px] font-bold text-white">
-                        {targetFull ? '队友槽满' : '传送'}
+                        {isDefenseBlocked ? `专项已满(${MAX_DEFENSE_EQUIPPED}/${MAX_DEFENSE_EQUIPPED})` : targetFull ? '队友槽满' : '传送'}
                       </span>
                     </button>
                   );
                 })}
               </div>
             )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 8. 掠夺或补充道具超格/达上限：选择丢弃旧道具替换或放弃折现
+  if (game.phase === 'ITEM_REPLACE_DECISION' && game.pendingAction?.type === 'ITEM_REPLACE_DECISION') {
+    const pending = game.pendingAction;
+    if (pending.playerId !== me.id) return null;
+    const incomingDef = SHOP_ITEM_MAP[pending.incomingItem.itemId];
+    if (!incomingDef) return null;
+    const incomingCat = ITEM_CATEGORY_META[incomingDef.category];
+    const incomingCorner = getDefenseCornerIcon(incomingDef);
+    const currentList = pending.slotKind === 'tactic' ? me.tacticCards : me.inventory;
+    const slotLimit = pending.slotKind === 'tactic' ? TACTIC_SLOT_LIMIT : game.config.inventoryLimit;
+    const reasonHint =
+      pending.reason === 'defense_cap'
+        ? `专项防护装已达上限（${MAX_DEFENSE_EQUIPPED}/${MAX_DEFENSE_EQUIPPED}），仅可丢弃已有专项防具进行替换`
+        : pending.reason === 'tactic_full'
+        ? `独立战术秘卡槽已满（${currentList.length}/${slotLimit}），请选择丢弃 1 张旧战术卡或放弃`
+        : `防具与保命行囊已满（${currentList.length}/${slotLimit}），请选择丢弃 1 件旧装备或放弃`;
+
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/65 p-4 backdrop-blur-xs">
+        <div className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-2xl border-2 border-amber-500/70 bg-[#FFFDF8] shadow-2xl">
+          <div className="bg-gradient-to-r from-amber-700 via-orange-600 to-rose-600 px-5 py-4 text-white">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-amber-100">
+              <ArrowLeftRight className="h-4 w-4" />
+              栏位超限 · 丢弃替换抉择
+            </div>
+            <h3 className="mt-1 text-lg font-extrabold">
+              {pending.sourceEmoji} {pending.sourceTitle}
+            </h3>
+            <p className="mt-0.5 text-xs text-amber-50">{pending.sourceDetail}</p>
+          </div>
+
+          <div className="space-y-3 p-4 sm:p-5">
+            {/* 新获得的道具预览 */}
+            <div className="rounded-xl border-2 border-emerald-400/80 bg-emerald-50/70 p-3">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <span className="rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-extrabold text-white">
+                  新获道具
+                </span>
+                <span className="rounded bg-white px-1.5 py-0.5 text-[10.5px] font-bold text-stone-600">
+                  耐久 {pending.incomingItem.durability}/{pending.incomingItem.maxDurability}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white text-xl shadow-2xs">
+                  <span>{incomingDef.emoji}</span>
+                  {incomingCorner && (
+                    <span
+                      title={incomingCorner.title}
+                      className="pointer-events-none absolute -right-1 -bottom-1 flex h-4.5 w-4.5 items-center justify-center rounded-full border border-white bg-stone-900/90 text-[10px] leading-none"
+                    >
+                      {incomingCorner.emoji}
+                    </span>
+                  )}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="truncate text-sm font-black text-stone-900">
+                      {incomingDef.name}
+                    </span>
+                    <span
+                      className={`rounded border px-1.5 py-0.2 text-[10px] font-semibold ${incomingCat.badgeClass}`}
+                    >
+                      {incomingCat.label}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-stone-600">{incomingDef.shortDesc}</p>
+                </div>
+              </div>
+              <ItemDefenseBadges item={incomingDef} variant="compact" className="mt-1.5" />
+            </div>
+
+            <div className="rounded-lg border border-amber-300/80 bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-900">
+              {reasonHint}
+            </div>
+
+            {/* 当前栏位已有道具列表 */}
+            <div className="space-y-1.5">
+              <div className="text-xs font-extrabold text-stone-700">
+                选择要丢弃的现有{pending.slotKind === 'tactic' ? '战术卡' : '装备'}：
+              </div>
+              {currentList.map((owned) => {
+                const def = SHOP_ITEM_MAP[owned.itemId];
+                if (!def) return null;
+                const cat = ITEM_CATEGORY_META[def.category];
+                const lockedByDefenseCap =
+                  pending.reason === 'defense_cap' && def.category !== 'defense';
+                return (
+                  <button
+                    key={owned.instanceId}
+                    type="button"
+                    disabled={lockedByDefenseCap}
+                    onClick={() => onResolveItemReplace(owned.instanceId)}
+                    className={`flex w-full items-center justify-between gap-2 rounded-xl border p-2.5 text-left transition ${
+                      lockedByDefenseCap
+                        ? 'cursor-not-allowed border-stone-200 bg-stone-50 opacity-55'
+                        : 'cursor-pointer border-stone-200 bg-white hover:border-rose-400 hover:bg-rose-50/40'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-stone-900">
+                        <span>{def.emoji}</span>
+                        <span className="truncate">{def.name}</span>
+                        <span
+                          className={`rounded border px-1 py-0.2 text-[9.5px] font-semibold ${cat.badgeClass}`}
+                        >
+                          {cat.label}
+                        </span>
+                        <span className="text-[10.5px] font-semibold text-stone-500">
+                          耐久 {owned.durability}/{owned.maxDurability}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 truncate text-[11px] text-stone-500">{def.shortDesc}</p>
+                    </div>
+                    <span
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-bold ${
+                        lockedByDefenseCap
+                          ? 'bg-stone-200 text-stone-500'
+                          : 'bg-rose-600 text-white'
+                      }`}
+                    >
+                      {lockedByDefenseCap ? (
+                        '保命位不占防具'
+                      ) : (
+                        <>
+                          <Trash2 className="h-3 w-3" />
+                          丢弃换新
+                        </>
+                      )}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* 放弃新道具按钮 */}
+            <button
+              type="button"
+              onClick={() => onResolveItemReplace(null)}
+              className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-stone-300 bg-stone-100 px-4 py-2.5 text-xs font-extrabold text-stone-700 transition hover:bg-stone-200"
+            >
+              {pending.fallbackCash > 0
+                ? `放弃【${incomingDef.name}】· 折现 +${pending.fallbackCash} 金`
+                : `放弃【${incomingDef.name}】· 保留现有装备`}
+            </button>
           </div>
         </div>
       </div>

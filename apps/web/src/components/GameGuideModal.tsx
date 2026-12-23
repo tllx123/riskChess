@@ -8,12 +8,19 @@ import {
   DEFAULT_GAME_CONFIG,
   FINISH_RULE_LABELS,
   GAMBLE_SUCCESS_MIN_ROLL,
+  HAZARD_STREAK_BONUS_PER_STACK,
+  HAZARD_STREAK_MAX_STACK,
   HAZARD_VISIBILITY_LABELS,
+  LEADER_BOUNTY_MIN_LEAD,
+  LEADER_BOUNTY_REWARD_CASH,
   MAX_CHAIN_DEPTH,
+  MAX_DEFENSE_EQUIPPED,
   PENALTY_MODE_LABELS,
   PUSH_LUCK_BONUS_CASH,
   PUSH_LUCK_FAIL_PENALTY_CASH,
   RANK_SCORE_BY_PLAYERS,
+  REVENGE_BONUS_STEPS,
+  REVENGE_TURNS_GRANTED,
   RISK_BRANCH_BONUS_MULTIPLIER,
   RISK_BRANCH_DURABILITY_COST,
   SHOP_TIMING_LABELS,
@@ -116,9 +123,9 @@ export function GameGuideModal({
         },
         {
           title: '🎒 动态肉鸽商栈 & 独立战术秘卡槽',
-          status: `背包${cfg.inventoryLimit}格 + 战术${TACTIC_SLOT_LIMIT}槽`,
+          status: `背包${cfg.inventoryLimit}格(防具≤${MAX_DEFENSE_EQUIPPED}) + 战术${TACTIC_SLOT_LIMIT}槽`,
           active: true,
-          desc: `防具/保命神器占用行囊位（${cfg.inventoryLimit} 格），竞速与互坑战术卡存入独立 ${TACTIC_SLOT_LIMIT} 格战术槽互不挤占！商店每次生成含随机特卖的动态货架，当次买错未离店前卖出可按原价 100% 退还，离店后再卖按 ${Math.round(cfg.sellRefundRate * 100)}% 折现。逛店时支持点击「看地图」暂收商店查看前方格子后再回来购买。`,
+          desc: `防具与保命神器共用行囊位（${cfg.inventoryLimit} 格），但专项防护装至多同时携带 ${MAX_DEFENSE_EQUIPPED} 件，其余行囊格位只能配备保命神器；竞速与互坑战术卡存入独立 ${TACTIC_SLOT_LIMIT} 格战术槽互不挤占！商店每次生成含随机特卖的动态货架，当次买错未离店前卖出可按原价 100% 退还，离店后再卖按 ${Math.round(cfg.sellRefundRate * 100)}% 折现。逛店时支持点击「看地图」暂收商店查看前方格子后再回来购买。`,
         },
         {
           title: '🏆 混战终局积分排名规则',
@@ -236,7 +243,7 @@ export function GameGuideModal({
           title: '🗺️ 棋盘长度 & 🎒 背包容量',
           status: `${cfg.boardLength} 格 · 背包 ${cfg.inventoryLimit} 格`,
           active: true,
-          desc: '棋盘长度支持 40 格（快局约 5~8 分钟）、60 格（标准五大地貌全体验）、80 格（长途拉锯马拉松）。背包容量控制防具/神器行囊格数（3~8 格），独立战术秘卡槽固定为 2 格不占防具位。',
+          desc: `棋盘长度支持 40 格（快局约 5~8 分钟）、60 格（标准五大地貌全体验）、80 格（长途拉锯马拉松）。背包容量控制防具/保命行囊格数（3~8 格，其中专项防具固定至多 ${MAX_DEFENSE_EQUIPPED} 件，剩余格位仅限配备保命神器），独立战术秘卡槽固定为 ${TACTIC_SLOT_LIMIT} 格不占防具位。`,
         },
         {
           title: '🛝 滑梯密度 & ⚡ AI 行动倍速',
@@ -248,7 +255,7 @@ export function GameGuideModal({
     },
     {
       key: 'modules',
-      heading: '✨ 开关类玩法选项全解（对应规则台 7 个玩法开关）',
+      heading: '✨ 开关类玩法选项全解（对应规则台 9 个玩法开关）',
       items: [
         {
           title: '🔀 秘境险道岔路',
@@ -261,6 +268,18 @@ export function GameGuideModal({
           status: cfg.enablePushLuck ? '已开启' : '未开启',
           active: cfg.enablePushLuck,
           desc: `安全停在宝箱格或营地格后，弹窗询问见好就收或贪心再掷一次狂飙骰（每回合限 1 次）：若后续化解危机成功额外奖 +${PUSH_LUCK_BONUS_CASH} 金，若应对失败则额外惩罚 -${PUSH_LUCK_FAIL_PENALTY_CASH} 金！`,
+        },
+        {
+          title: '✨ 开局肉鸽祝福',
+          status: cfg.enableBlessings ? '已开启' : '未开启',
+          active: cfg.enableBlessings,
+          desc: '开局整备商店提供三选一流派被动祝福（赌徒之魂：生死骰+1点且胜出加金；赏金猎人：危机连击赏金翻倍；暴躁路霸：同格碰撞双效触发；暗影商贩：进店首刷免费且买命享7折），出发前可自由切换，未选出发时自动锁定首项。',
+        },
+        {
+          title: '👑 悬赏连击与复仇',
+          status: cfg.enableComebackMechanics ? '已开启' : '未开启',
+          active: cfg.enableComebackMechanics,
+          desc: `连续化解危机可叠加连击赏金（每层 +${HAZARD_STREAK_BONUS_PER_STACK} 金，上限 ${HAZARD_STREAK_MAX_STACK} 层）；领先第二名 ≥${LEADER_BOUNTY_MIN_LEAD} 格的领跑者将被挂上悬赏（重创或整蛊命中奖 +${LEADER_BOUNTY_REWARD_CASH} 金）；中后段惨遭击飞回起点将激活「复仇疾行」，接下来 ${REVENGE_TURNS_GRANTED} 回合掷骰自动 +${REVENGE_BONUS_STEPS} 步！`,
         },
         {
           title: '🚀 正向风洞捷径',

@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  ALL_HAZARD_TAGS,
   BIOME_META,
   BOARD_HEIGHT,
   BOARD_WIDTH,
   FLIGHT_STYLE_CONFIG,
   HAZARD_EVENT_MAP,
   HAZARD_TAG_META,
+  LEADER_BOUNTY_REWARD_CASH,
   TEAM_META,
+  type BiomeId,
   type BoardSlide,
   type GameState,
+  type HazardTag,
   type MapNode,
 } from '@risk-chess/shared';
 import {
@@ -31,6 +35,23 @@ import {
   type ActiveFlightAnim,
 } from './FlightEffectsLayer';
 
+/** 棋子头顶即时飘字反馈数据 */
+export interface FloatingTextItem {
+  id: string;
+  playerId: string;
+  text: string;
+  tone: 'gold' | 'good' | 'danger' | 'combo' | 'info';
+  delayMs?: number;
+}
+
+/** 掷骰悬停预判的单格落点与风险标签 */
+export interface LandingPreviewItem {
+  nodeIndex: number;
+  stepsLabel: string;
+  tone: 'safe' | 'good' | 'warn' | 'danger' | 'finish';
+  badge: string;
+}
+
 interface BoardCanvasProps {
   game: GameState;
   activeFlight: ActiveFlightAnim | null;
@@ -47,78 +68,222 @@ interface BoardCanvasProps {
   stepDurationMs?: number;
   flightFocusIndex?: number | null;
   selectingTileMode?: boolean;
+  /** 悬停掷骰模式时展示的潜在落点与风险预判 */
+  landingPreviews?: LandingPreviewItem[];
+  /** 棋子头顶即时飘字反馈队列 */
+  floatingTexts?: FloatingTextItem[];
+  /** 当前触发领跑悬赏的第一名玩家 ID */
+  leaderBountyPlayerId?: string | null;
   onSelectTile?: (nodeIndex: number) => void;
   onFlightComplete?: (seq: number) => void;
 }
 
-/** 渲染单个棋盘格的图标、配色与 3D 实体厚边颜色 */
-function getNodeVisual(node: MapNode, game: GameState) {
+/** 单个棋盘格的 3D 地貌视觉描述 */
+interface NodeVisualMeta {
+  emoji: string;
+  bg: string;
+  rim: string;
+  sub: string;
+  /** 3D 模式下相对棋盘地面的抬升高度（px） */
+  elevationZ: number;
+  /** 3D 实体厚边厚度（px） */
+  rimHeight: number;
+  /** 地貌专属动态/纹理样式类 */
+  surfaceClass: string;
+  /** 是否为凹陷坑洞型地貌（熔岩/毒沼/机关坑） */
+  recessed?: boolean;
+  /** 3D 模式下的环境微光色 */
+  accentGlow?: string;
+  /** 可见危机大类标签（用于显示防具对应色标角标） */
+  hazardTag?: HazardTag;
+}
+
+/** 按危机大类统一生成专属配色与材质（与商店防具标签色系 100% 对齐） */
+function getHazardTagVisual(
+  tag: HazardTag,
+  isHigh: boolean,
+  isRiskBranch?: boolean
+): Pick<
+  NodeVisualMeta,
+  'bg' | 'rim' | 'surfaceClass' | 'elevationZ' | 'rimHeight' | 'recessed' | 'accentGlow' | 'hazardTag'
+> {
+  const elevationZ = isRiskBranch ? 10 : isHigh ? 1 : 2;
+  const rimHeight = isRiskBranch ? 8 : 3;
+  const recessed = !isRiskBranch;
+
+  switch (tag) {
+    case 'elemental':
+      // 天灾元素：炽橙色系（对应元素抗性防具）
+      return {
+        bg: isHigh
+          ? 'text-orange-50 border-orange-400'
+          : 'text-orange-950 border-orange-500',
+        rim: isHigh ? '#7C2D12' : '#EA580C',
+        surfaceClass: isHigh ? 'tile-surface-lava' : 'tile-surface-elemental',
+        elevationZ,
+        rimHeight,
+        recessed,
+        accentGlow: isHigh ? 'rgba(234, 88, 12, 0.5)' : 'rgba(249, 115, 22, 0.28)',
+        hazardTag: 'elemental',
+      };
+    case 'toxic':
+      // 毒瘴诅咒：紫罗兰色系（对应圣光净灵防具）
+      return {
+        bg: isHigh
+          ? 'text-purple-50 border-purple-400'
+          : 'text-purple-950 border-purple-500',
+        rim: isHigh ? '#3B0764' : '#7C3AED',
+        surfaceClass: isHigh ? 'tile-surface-toxic' : 'tile-surface-toxic-soft',
+        elevationZ,
+        rimHeight,
+        recessed,
+        accentGlow: isHigh ? 'rgba(147, 51, 234, 0.48)' : 'rgba(124, 58, 237, 0.28)',
+        hazardTag: 'toxic',
+      };
+    case 'terrain':
+      // 地形机关：天蓝色系（对应工程硬甲防具）
+      return {
+        bg: isHigh
+          ? 'text-sky-50 border-sky-300'
+          : 'text-sky-950 border-sky-500',
+        rim: isHigh ? '#0C4A6E' : '#0284C7',
+        surfaceClass: isHigh ? 'tile-surface-terrain-high' : 'tile-surface-terrain',
+        elevationZ,
+        rimHeight,
+        recessed,
+        accentGlow: isHigh ? 'rgba(2, 132, 199, 0.45)' : 'rgba(14, 165, 233, 0.25)',
+        hazardTag: 'terrain',
+      };
+    case 'ambush':
+      // 劫匪伏击：玫红色系（对应通行凭证防具）
+      return {
+        bg: isHigh
+          ? 'text-rose-50 border-rose-300'
+          : 'text-rose-950 border-rose-500',
+        rim: isHigh ? '#881337' : '#BE123C',
+        surfaceClass: isHigh ? 'tile-surface-ambush-high' : 'tile-surface-ambush',
+        elevationZ,
+        rimHeight,
+        recessed,
+        accentGlow: isHigh ? 'rgba(225, 29, 72, 0.45)' : 'rgba(244, 63, 94, 0.25)',
+        hazardTag: 'ambush',
+      };
+  }
+}
+
+/** 随焦点玩家所在地貌平滑过渡的 3D 舞台环境光背景 */
+const BIOME_STAGE_BG_3D: Record<BiomeId, string> = {
+  emerald: 'radial-gradient(ellipse at 50% 35%, #F6F4E1 0%, #DFDFC2 62%, #B8C4A3 100%)',
+  abyss: 'radial-gradient(ellipse at 50% 35%, #EEF6F9 0%, #D3E4EC 62%, #A5C3D4 100%)',
+  volcano: 'radial-gradient(ellipse at 50% 35%, #FBF0E4 0%, #EBD0B8 62%, #CFA382 100%)',
+  glacier: 'radial-gradient(ellipse at 50% 35%, #F1F4FB 0%, #D8E0F0 62%, #B2C0DC 100%)',
+  astral: 'radial-gradient(ellipse at 50% 35%, #F5EFFB 0%, #DFD1EE 62%, #BDA8D8 100%)',
+};
+
+/** 渲染单个棋盘格的图标、配色、3D 高度与地貌质感 */
+function getNodeVisual(node: MapNode, game: GameState): NodeVisualMeta {
   const vis = game.config.hazardVisibility;
   switch (node.type) {
     case 'start':
       return {
         emoji: '⛺',
-        bg: 'bg-emerald-600 text-white border-emerald-200',
-        rim: '#065F46',
+        bg: 'text-white border-emerald-200',
+        rim: '#064E3B',
         sub: '起点',
+        elevationZ: 10,
+        rimHeight: 10,
+        surfaceClass: 'tile-surface-start',
+        accentGlow: 'rgba(16, 185, 129, 0.32)',
       };
     case 'finish':
       return {
         emoji: '👑',
-        bg: 'bg-gradient-to-br from-amber-400 to-amber-600 text-white border-yellow-200',
-        rim: '#B45309',
+        bg: 'text-white border-yellow-100',
+        rim: '#92400E',
         sub: '终点',
+        elevationZ: 15,
+        rimHeight: 13,
+        surfaceClass: 'tile-surface-finish',
+        accentGlow: 'rgba(245, 158, 11, 0.55)',
       };
     case 'shop':
       return {
         emoji: '🏪',
-        bg: 'bg-amber-100 text-amber-900 border-amber-500',
-        rim: '#D97706',
+        bg: 'text-amber-950 border-amber-500',
+        rim: '#B45309',
         sub: '商店',
+        elevationZ: 8,
+        rimHeight: 8,
+        surfaceClass: 'tile-surface-shop',
+        accentGlow: 'rgba(245, 158, 11, 0.25)',
       };
     case 'treasure':
       return {
         emoji: '💰',
-        bg: 'bg-yellow-100 text-yellow-900 border-yellow-500',
-        rim: '#CA8A04',
+        bg: 'text-amber-950 border-yellow-400',
+        rim: '#A16207',
         sub: `+${node.treasureCash ?? 200}`,
+        elevationZ: 8,
+        rimHeight: 8,
+        surfaceClass: 'tile-surface-treasure',
+        accentGlow: 'rgba(234, 179, 8, 0.35)',
       };
     case 'checkpoint':
       return {
-        emoji: '🏕️',
-        bg: 'bg-teal-100 text-teal-900 border-teal-500',
-        rim: '#0F766E',
+        emoji: '🏛️',
+        bg: 'text-teal-950 border-teal-400',
+        rim: '#115E59',
         sub: '营地',
+        elevationZ: 10,
+        rimHeight: 10,
+        surfaceClass: 'tile-surface-temple',
+        accentGlow: 'rgba(20, 184, 166, 0.34)',
       };
     case 'fate':
       return {
         emoji: '✨',
-        bg: 'bg-purple-100 text-purple-900 border-purple-400',
-        rim: '#7E22CE',
+        bg: 'text-indigo-950 border-indigo-400',
+        rim: '#4338CA',
         sub: '奇遇',
+        elevationZ: 7,
+        rimHeight: 7,
+        surfaceClass: 'tile-surface-fate',
+        accentGlow: 'rgba(99, 102, 241, 0.3)',
       };
     case 'slide_down':
       return {
         emoji: '🛝',
-        bg: 'bg-rose-100 text-rose-900 border-rose-500',
-        rim: '#BE123C',
+        bg: 'text-rose-950 border-rose-500',
+        rim: '#9F1239',
         sub: `→${node.slideTargetIndex}`,
+        elevationZ: 4,
+        rimHeight: 5,
+        surfaceClass: 'tile-surface-slide',
+        accentGlow: 'rgba(244, 63, 94, 0.28)',
       };
     case 'shortcut_up':
       return {
         emoji: '🚀',
-        bg: 'bg-emerald-100 text-emerald-900 border-emerald-500',
+        bg: 'text-emerald-950 border-emerald-500',
         rim: '#047857',
         sub: `→${node.slideTargetIndex}`,
+        elevationZ: 7,
+        rimHeight: 7,
+        surfaceClass: 'tile-surface-shortcut',
+        accentGlow: 'rgba(16, 185, 129, 0.32)',
       };
     case 'hazard': {
       const hz = node.hazardId ? HAZARD_EVENT_MAP[node.hazardId] : undefined;
       if (node.isRiskBranch && !node.revealed) {
         return {
           emoji: '❓',
-          bg: 'bg-purple-100 text-purple-950 border-purple-500',
-          rim: '#7E22CE',
+          bg: 'text-purple-100 border-purple-400',
+          rim: '#3B0764',
           sub: '暗雷★★★',
+          elevationZ: 11,
+          rimHeight: 9,
+          surfaceClass: 'tile-surface-branch',
+          accentGlow: 'rgba(168, 85, 247, 0.45)',
         };
       }
       if (vis === 'blind' && !node.revealed) {
@@ -127,29 +292,27 @@ function getNodeVisual(node: MapNode, game: GameState) {
           bg: 'bg-stone-200 text-stone-700 border-stone-400',
           rim: '#78716C',
           sub: '盲盒',
+          elevationZ: 2,
+          rimHeight: 4,
+          surfaceClass: 'tile-surface-blind',
+          recessed: true,
         };
       }
       if (vis === 'semi_fog' && !node.revealed && hz) {
         const tagMeta = HAZARD_TAG_META[hz.tag];
         return {
           emoji: tagMeta.emoji,
-          bg: 'bg-white/95 text-stone-800 border-stone-400',
-          rim: '#A8A29E',
-          sub: tagMeta.name,
+          sub: tagMeta.name.slice(0, 2),
+          ...getHazardTagVisual(hz.tag, false, node.isRiskBranch),
         };
       }
       if (hz) {
         const stars = '★'.repeat(hz.dangerLevel);
+        const isHigh = hz.dangerLevel === 3;
         return {
           emoji: hz.emoji,
-          bg:
-            hz.dangerLevel === 3
-              ? 'bg-red-50 text-red-900 border-red-400'
-              : hz.dangerLevel === 2
-              ? 'bg-orange-50 text-orange-900 border-orange-400'
-              : 'bg-white text-stone-800 border-stone-300',
-          rim: hz.dangerLevel === 3 ? '#DC2626' : hz.dangerLevel === 2 ? '#EA580C' : '#A8A29E',
           sub: stars,
+          ...getHazardTagVisual(hz.tag, isHigh, node.isRiskBranch),
         };
       }
       return {
@@ -157,6 +320,10 @@ function getNodeVisual(node: MapNode, game: GameState) {
         bg: 'bg-white text-stone-800 border-stone-300',
         rim: '#A8A29E',
         sub: '危机',
+        elevationZ: 2,
+        rimHeight: 4,
+        surfaceClass: 'tile-surface-blind',
+        recessed: true,
       };
     }
   }
@@ -300,11 +467,32 @@ export function BoardCanvas({
   stepDurationMs = 380,
   flightFocusIndex = null,
   selectingTileMode = false,
+  landingPreviews = [],
+  floatingTexts = [],
+  leaderBountyPlayerId = null,
   onSelectTile,
   onFlightComplete,
 }: BoardCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const boardLayerRef = useRef<HTMLDivElement | null>(null);
+
+  const previewMap = useMemo(() => {
+    const map = new Map<number, LandingPreviewItem>();
+    for (const item of landingPreviews) {
+      map.set(item.nodeIndex, item);
+    }
+    return map;
+  }, [landingPreviews]);
+
+  const floatingByPlayer = useMemo(() => {
+    const map = new Map<string, FloatingTextItem[]>();
+    for (const item of floatingTexts) {
+      const list = map.get(item.playerId) ?? [];
+      list.push(item);
+      map.set(item.playerId, list);
+    }
+    return map;
+  }, [floatingTexts]);
 
   const [viewMode, setViewMode] = useState<'3d' | '2d'>('3d');
   const [tiltDeg, setTiltDeg] = useState(38);
@@ -839,6 +1027,54 @@ export function BoardCanvas({
       .filter((x): x is NonNullable<typeof x> => x !== null);
   }, [game.slides, nodes]);
 
+  // 计算五大奇幻地貌分区的包围区域与浮雕中心（用于底层地形分区渲染）
+  const biomeZones = useMemo(() => {
+    const groups = new Map<
+      BiomeId,
+      { minX: number; maxX: number; minY: number; maxY: number; count: number }
+    >();
+    for (const n of nodes) {
+      const prev = groups.get(n.biome);
+      if (!prev) {
+        groups.set(n.biome, { minX: n.x, maxX: n.x, minY: n.y, maxY: n.y, count: 1 });
+      } else {
+        prev.minX = Math.min(prev.minX, n.x);
+        prev.maxX = Math.max(prev.maxX, n.x);
+        prev.minY = Math.min(prev.minY, n.y);
+        prev.maxY = Math.max(prev.maxY, n.y);
+        prev.count += 1;
+      }
+    }
+    return Array.from(groups.entries()).map(([biome, box]) => {
+      const padX = 96;
+      const padY = 82;
+      const x = Math.max(36, box.minX - padX);
+      const y = Math.max(36, box.minY - padY);
+      const width = Math.min(BOARD_WIDTH - 72 - x, box.maxX - box.minX + padX * 2);
+      const height = Math.min(BOARD_HEIGHT - 72 - y, box.maxY - box.minY + padY * 2);
+      return {
+        biome,
+        meta: BIOME_META[biome],
+        x,
+        y,
+        width: Math.max(180, width),
+        height: Math.max(140, height),
+      };
+    });
+  }, [nodes]);
+
+  // 预计算每个节点的 3D 视觉配置（同时供格子渲染与棋子 Z 轴贴地高度复用）
+  const nodeVisualMap = useMemo(() => {
+    const map = new Map<number, NodeVisualMeta>();
+    for (const n of nodes) {
+      map.set(n.index, getNodeVisual(n, game));
+    }
+    return map;
+  }, [nodes, game]);
+
+  const activeBiome: BiomeId =
+    (currentFocusPos !== undefined ? nodes[currentFocusPos]?.biome : undefined) ?? 'emerald';
+
   // 为每名玩家计算稳定坐标偏移（保持 DOM key 与顺序稳定，绝不因分组重排闪烁）
   const playerCoords = useMemo(() => {
     const groups = new Map<number, string[]>();
@@ -880,9 +1116,8 @@ export function BoardCanvas({
       onWheel={handleWheel}
       style={{
         perspective: is3D ? `${CAMERA_CONFIG.perspectivePx}px` : 'none',
-        background: is3D
-          ? 'radial-gradient(ellipse at 50% 35%, #FAF1DD 0%, #EAD8B8 65%, #D3B88C 100%)'
-          : '#F7EFE0',
+        background: is3D ? BIOME_STAGE_BG_3D[activeBiome] : '#F7EFE0',
+        transition: 'background 700ms ease',
       }}
       className="relative h-full w-full touch-none select-none overflow-hidden rounded-2xl border-2 border-amber-900/25 shadow-xl"
     >
@@ -914,6 +1149,33 @@ export function BoardCanvas({
           {showSlideLines ? <Eye className="h-3.5 w-3.5 text-amber-700" /> : <EyeOff className="h-3.5 w-3.5 text-stone-300" />}
           <span>{showSlideLines ? '飞线' : '已隐线'}</span>
         </button>
+
+        {/* 4 类防具对应陷阱色彩图例 */}
+        <div
+          title="棋盘陷阱颜色与商店防具标签完全对应"
+          className="hidden items-center gap-1.5 rounded-full border border-amber-900/15 bg-white/88 px-2.5 py-1 text-[11px] font-bold text-stone-700 shadow-xs backdrop-blur md:inline-flex"
+        >
+          {ALL_HAZARD_TAGS.map((tag) => {
+            const tm = HAZARD_TAG_META[tag];
+            return (
+              <span
+                key={tag}
+                title={`${tm.name}：${tm.hint}`}
+                className="inline-flex items-center gap-1"
+              >
+                <span
+                  className="inline-block h-2.5 w-2.5 rounded-full border border-white shadow-2xs"
+                  style={{ backgroundColor: tm.color }}
+                />
+                <span>
+                  {tm.emoji}
+                  {tm.name.slice(0, 2)}
+                </span>
+              </span>
+            );
+          })}
+        </div>
+
         {selectingTileMode && (
           <span className="animate-pulse rounded-full bg-amber-500 px-3 py-1 text-xs font-extrabold text-white shadow-md">
             🍌 请点击棋盘格子埋放香蕉皮
@@ -1096,40 +1358,108 @@ export function BoardCanvas({
               </marker>
             </defs>
 
+            {/* 五大奇幻地貌分区地形浮雕与疆界水印 */}
+            {biomeZones.map((zone) => (
+              <g key={zone.biome}>
+                <rect
+                  x={zone.x}
+                  y={zone.y}
+                  width={zone.width}
+                  height={zone.height}
+                  rx={42}
+                  ry={42}
+                  fill={zone.meta.bgTint}
+                  stroke={zone.meta.borderTint}
+                  strokeWidth={2.5}
+                  strokeDasharray="10 8"
+                />
+                <text
+                  x={zone.x + 26}
+                  y={zone.y + 34}
+                  fill={zone.meta.accentColor}
+                  fontSize={18}
+                  fontWeight={900}
+                  opacity={0.55}
+                  letterSpacing={2}
+                >
+                  {zone.meta.emoji} {zone.meta.name}
+                </text>
+              </g>
+            ))}
+
+            {/* 立体石板主干道：底投影 + 暗石边 + 暖石面 + 石砖接缝 */}
             <path
               d={roadPathD}
               fill="none"
-              stroke="rgba(120, 83, 42, 0.2)"
-              strokeWidth={24}
+              stroke="rgba(68, 44, 18, 0.22)"
+              strokeWidth={30}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              transform="translate(0, 7)"
+            />
+            <path
+              d={roadPathD}
+              fill="none"
+              stroke="#B89563"
+              strokeWidth={26}
               strokeLinecap="round"
               strokeLinejoin="round"
             />
             <path
               d={roadPathD}
               fill="none"
-              stroke="#EAD7B7"
-              strokeWidth={14}
+              stroke="#EFE0C2"
+              strokeWidth={17}
               strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d={roadPathD}
+              fill="none"
+              stroke="rgba(146, 108, 60, 0.28)"
+              strokeWidth={13}
+              strokeDasharray="2 16"
+              strokeLinecap="butt"
               strokeLinejoin="round"
             />
 
-            {/* 秘境险道岔路紫金支线 */}
+            {/* 秘境险道岔路：深渊投影 + 紫金护栏 + 立体横木栈道 */}
             {branchPaths.map((bp) => (
               <g key={bp.id}>
                 <path
                   d={bp.d}
                   fill="none"
-                  stroke="rgba(147, 51, 234, 0.16)"
-                  strokeWidth={18}
+                  stroke="rgba(30, 10, 56, 0.28)"
+                  strokeWidth={26}
                   strokeLinecap="round"
                   strokeLinejoin="round"
+                  transform="translate(0, 12)"
                 />
                 <path
                   d={bp.d}
                   fill="none"
-                  stroke="#A855F7"
-                  strokeWidth={3.5}
-                  strokeDasharray="12 8"
+                  stroke="#581C87"
+                  strokeWidth={22}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  opacity={0.85}
+                />
+                <path
+                  d={bp.d}
+                  fill="none"
+                  stroke="#C084FC"
+                  strokeWidth={16}
+                  strokeDasharray="5 9"
+                  strokeLinecap="butt"
+                  strokeLinejoin="round"
+                  opacity={0.85}
+                />
+                <path
+                  d={bp.d}
+                  fill="none"
+                  stroke="#F3E8FF"
+                  strokeWidth={2.5}
+                  strokeDasharray="10 10"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                   opacity={0.75}
@@ -1188,12 +1518,46 @@ export function BoardCanvas({
 
           {/* 3D 实体厚边格子节点层 */}
           {nodes.map((node) => {
-            const vis = getNodeVisual(node, game);
+            const vis = nodeVisualMap.get(node.index) ?? getNodeVisual(node, game);
             const isValidTrapTarget =
               selectingTileMode && node.type !== 'start' && node.type !== 'finish' && !node.trap;
             const isSelected = selectedNode?.index === node.index;
             const isActiveStep = activeStepIndex === node.index;
             const isInTrail = trailSet.has(node.index);
+            const preview = previewMap.get(node.index);
+            const previewRingClass =
+              preview?.tone === 'danger'
+                ? 'z-25 scale-108 ring-4 ring-rose-500'
+                : preview?.tone === 'warn'
+                ? 'z-25 scale-108 ring-4 ring-amber-400'
+                : preview?.tone === 'finish'
+                ? 'z-25 scale-110 ring-4 ring-yellow-300'
+                : preview?.tone === 'good'
+                ? 'z-25 scale-108 ring-4 ring-emerald-400'
+                : preview
+                ? 'z-25 scale-106 ring-4 ring-sky-400'
+                : '';
+            const previewBadgeClass =
+              preview?.tone === 'danger'
+                ? 'border-rose-300 bg-rose-600 text-white'
+                : preview?.tone === 'warn'
+                ? 'border-amber-200 bg-amber-500 text-stone-950'
+                : preview?.tone === 'finish'
+                ? 'border-yellow-200 bg-gradient-to-r from-amber-400 to-yellow-500 text-stone-950'
+                : preview?.tone === 'good'
+                ? 'border-emerald-200 bg-emerald-600 text-white'
+                : 'border-sky-200 bg-sky-600 text-white';
+
+            const rimH = is3D ? vis.rimHeight : Math.max(2, Math.round(vis.rimHeight * 0.45));
+            const recessedInset = vis.recessed
+              ? ', inset 0 6px 12px rgba(15, 10, 8, 0.36), inset 0 -2px 4px rgba(255, 255, 255, 0.22)'
+              : ', inset 0 2px 3px rgba(255, 255, 255, 0.55)';
+            const glowShadow = is3D && vis.accentGlow ? `, 0 0 18px ${vis.accentGlow}` : '';
+            const baseBoxShadow = is3D
+              ? `0 ${rimH}px 0 ${vis.rim}, 0 ${rimH + 7}px ${14 + Math.round(vis.elevationZ * 0.6)}px rgba(20, 14, 8, ${
+                  node.isRiskBranch ? 0.36 : 0.22
+                })${glowShadow}${recessedInset}`
+              : `0 ${rimH}px 0 ${vis.rim}, 0 4px 8px rgba(0, 0, 0, 0.12)${recessedInset}`;
 
             return (
               <button
@@ -1215,11 +1579,13 @@ export function BoardCanvas({
                 onMouseLeave={() => {
                   if (!selectedNode?.slideId) setHighlightedSlideId(null);
                 }}
-                className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-2xl border-2 transition-transform duration-150 ${vis.bg} ${
+                className={`absolute -translate-x-1/2 -translate-y-1/2 rounded-2xl border-2 transition-transform duration-150 ${vis.surfaceClass} ${vis.bg} ${
                   isValidTrapTarget
                     ? 'z-20 cursor-pointer ring-4 ring-amber-400 hover:scale-115'
                     : isActiveStep
-                    ? 'z-20 scale-95 ring-4 ring-amber-400'
+                    ? 'animate-tile-impact z-20 scale-95 ring-4 ring-amber-400'
+                    : preview
+                    ? previewRingClass
                     : isSelected
                     ? 'z-20 scale-110 ring-4 ring-sky-400'
                     : isInTrail
@@ -1233,19 +1599,68 @@ export function BoardCanvas({
                   top: `${node.y}px`,
                   width: `${nodePx}px`,
                   height: `${nodePx}px`,
+                  transformStyle: is3D ? 'preserve-3d' : 'flat',
+                  transform: is3D
+                    ? `translateZ(${isSelected ? vis.elevationZ + 5 : vis.elevationZ}px)`
+                    : undefined,
                   boxShadow: isActiveStep
-                    ? `0 2px 0 ${vis.rim}, 0 0 22px rgba(245, 158, 11, 0.7)`
-                    : is3D
-                    ? `0 6px 0 ${vis.rim}, 0 10px 16px rgba(0, 0, 0, 0.16)`
-                    : `0 3px 0 ${vis.rim}, 0 4px 8px rgba(0, 0, 0, 0.1)`,
+                    ? `0 2px 0 ${vis.rim}, 0 0 22px rgba(245, 158, 11, 0.7)${recessedInset}`
+                    : preview
+                    ? `0 ${rimH}px 0 ${vis.rim}, 0 0 24px ${
+                        preview.tone === 'danger'
+                          ? 'rgba(244, 63, 94, 0.75)'
+                          : preview.tone === 'good'
+                          ? 'rgba(16, 185, 129, 0.72)'
+                          : preview.tone === 'finish'
+                          ? 'rgba(250, 204, 21, 0.85)'
+                          : 'rgba(56, 189, 248, 0.7)'
+                      }${recessedInset}`
+                    : baseBoxShadow,
                 }}
               >
+                {/* 终点神坛专属旋转圣光底座 */}
+                {node.type === 'finish' && (
+                  <span className="animate-ray-spin pointer-events-none absolute -inset-2.5 rounded-3xl border-2 border-dashed border-amber-300/80 opacity-85" />
+                )}
+
+                {/* 安全营地神庙微光基座边框 */}
+                {node.type === 'checkpoint' && (
+                  <span className="pointer-events-none absolute inset-1 rounded-xl border border-white/70" />
+                )}
+                {/* 悬停骰子时的潜在落点步数与风险角标 */}
+                {preview && (
+                  <span
+                    className={`pointer-events-none absolute -top-7 left-1/2 z-30 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-black shadow-lg ${
+                      is3D ? '' : '-translate-x-1/2'
+                    } ${previewBadgeClass}`}
+                    style={
+                      is3D
+                        ? {
+                            transform: `translate3d(-50%, 0, 20px) rotateZ(${-yawDeg}deg) rotateX(${-tiltDeg}deg)`,
+                          }
+                        : undefined
+                    }
+                  >
+                    {preview.stepsLabel} · {preview.badge}
+                  </span>
+                )}
                 {/* 踩踏瞬间金色冲击波 */}
                 {isActiveStep && (
                   <span
                     key={`ripple_${node.index}`}
                     className="animate-tile-ripple pointer-events-none absolute -inset-2 rounded-2xl border-3 border-amber-400"
                   />
+                )}
+
+                {/* 终点格 3D 悬浮王冠 */}
+                {node.type === 'finish' && (
+                  <span
+                    className={`pointer-events-none absolute top-0 left-1/2 text-2xl drop-shadow-[0_6px_10px_rgba(245,158,11,0.65)] ${
+                      is3D ? 'animate-crown-float-3d' : '-translate-x-1/2 -translate-y-9 animate-bounce'
+                    }`}
+                  >
+                    👑
+                  </span>
                 )}
 
                 <span className="absolute -top-2 -left-1.5 rounded-md bg-stone-800/90 px-1.5 py-0.5 text-[11px] font-bold leading-none text-white">
@@ -1267,6 +1682,19 @@ export function BoardCanvas({
                     className="absolute -top-2.5 -right-2 animate-bounce text-base drop-shadow"
                   >
                     🍌
+                  </span>
+                )}
+
+                {/* 防具对应陷阱大类色标角标（一眼识别需携带哪类防具） */}
+                {vis.hazardTag && (
+                  <span
+                    title={`${HAZARD_TAG_META[vis.hazardTag].name}（${HAZARD_TAG_META[vis.hazardTag].hint}）`}
+                    style={{ backgroundColor: HAZARD_TAG_META[vis.hazardTag].color }}
+                    className={`pointer-events-none absolute flex h-5 w-5 items-center justify-center rounded-full border-2 border-white text-[10px] leading-none text-white shadow ${
+                      node.trap || node.branchEntryId ? '-right-1.5 -bottom-1.5' : '-top-2 -right-1.5'
+                    }`}
+                  >
+                    {HAZARD_TAG_META[vis.hazardTag].emoji}
                   </span>
                 )}
 
@@ -1298,6 +1726,8 @@ export function BoardCanvas({
                 ? TEAM_META[player.teamId]
                 : null;
 
+            const pieceElevationZ = nodeVisualMap.get(coord.pos)?.elevationZ ?? 4;
+
             return (
               <div
                 key={`piece_${player.id}`}
@@ -1308,7 +1738,8 @@ export function BoardCanvas({
                   width: 0,
                   height: 0,
                   transformStyle: is3D ? 'preserve-3d' : 'flat',
-                  transition: `left ${slideMs}ms cubic-bezier(0.32, 0.94, 0.45, 1), top ${slideMs}ms cubic-bezier(0.32, 0.94, 0.45, 1)`,
+                  transform: is3D ? `translateZ(${pieceElevationZ}px)` : undefined,
+                  transition: `left ${slideMs}ms cubic-bezier(0.32, 0.94, 0.45, 1), top ${slideMs}ms cubic-bezier(0.32, 0.94, 0.45, 1), transform ${slideMs}ms cubic-bezier(0.32, 0.94, 0.45, 1)`,
                 }}
               >
                 {/* 紧贴格面的实体投影底座（起跳缩影、落脚实影） */}
@@ -1345,6 +1776,45 @@ export function BoardCanvas({
                     transformOrigin: 'bottom center',
                   }}
                 >
+                  {/* 棋子头顶即时飘字反馈层 */}
+                  {(floatingByPlayer.get(player.id)?.length ?? 0) > 0 && (
+                    <div className="pointer-events-none absolute bottom-full left-1/2 z-40 mb-1.5 flex -translate-x-1/2 flex-col-reverse items-center gap-1">
+                      {floatingByPlayer.get(player.id)!.map((ft) => {
+                        const toneClass =
+                          ft.tone === 'gold'
+                            ? 'border-amber-200 bg-gradient-to-r from-amber-500 to-yellow-400 text-stone-950'
+                            : ft.tone === 'good'
+                            ? 'border-emerald-200 bg-gradient-to-r from-emerald-600 to-teal-500 text-white'
+                            : ft.tone === 'danger'
+                            ? 'border-rose-200 bg-gradient-to-r from-rose-600 to-red-600 text-white'
+                            : ft.tone === 'combo'
+                            ? 'border-orange-200 bg-gradient-to-r from-orange-500 via-amber-500 to-rose-500 text-white'
+                            : 'border-sky-200 bg-gradient-to-r from-sky-600 to-indigo-600 text-white';
+                        return (
+                          <span
+                            key={ft.id}
+                            className={`animate-floating-text whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-black shadow-lg ${toneClass}`}
+                            style={
+                              ft.delayMs ? { animationDelay: `${ft.delayMs}ms` } : undefined
+                            }
+                          >
+                            {ft.text}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* 领跑第一名悬赏通缉标签 */}
+                  {leaderBountyPlayerId === player.id && !player.finishedAtFinish && (
+                    <div
+                      title={`重创或整蛊领跑者可斩获悬赏奖金 +${LEADER_BOUNTY_REWARD_CASH} 金`}
+                      className="mb-1 whitespace-nowrap rounded-full border border-rose-300 bg-gradient-to-r from-rose-600 to-orange-500 px-2 py-0.5 text-[9.5px] font-black text-white shadow-md"
+                    >
+                      🎯 悬赏 +{LEADER_BOUNTY_REWARD_CASH}金
+                    </div>
+                  )}
+
                   {/* 走步实时步数气泡 */}
                   {isWalkingThis && stepProgress && (
                     <div className="mb-1 whitespace-nowrap rounded-full border border-amber-300 bg-amber-500 px-2 py-0.5 text-[10px] font-black text-white shadow-md">
@@ -1389,6 +1859,22 @@ export function BoardCanvas({
                     )}
                     {player.debuffs.slowCap && (
                       <span className="absolute -right-1.5 -top-1.5 text-sm">🕸️</span>
+                    )}
+                    {(player.hazardStreak ?? 0) >= 2 && (
+                      <span
+                        title={`危机化解 ${player.hazardStreak} 连击`}
+                        className="absolute -right-2 -bottom-1 rounded-full border border-amber-200 bg-gradient-to-r from-orange-500 to-rose-500 px-1 text-[9px] leading-tight font-black text-white shadow"
+                      >
+                        🔥{player.hazardStreak}
+                      </span>
+                    )}
+                    {(player.revengeTurns ?? 0) > 0 && (
+                      <span
+                        title={`复仇疾行剩余 ${player.revengeTurns} 回合`}
+                        className="absolute -top-1.5 -left-2 rounded-full border border-sky-200 bg-sky-600 px-1 text-[9px] leading-tight font-black text-white shadow"
+                      >
+                        ⚡
+                      </span>
                     )}
                   </div>
                   <div className="mt-0.5 max-w-26 truncate rounded bg-stone-900/90 px-1.5 py-0.5 text-center text-[11px] font-bold text-white shadow">

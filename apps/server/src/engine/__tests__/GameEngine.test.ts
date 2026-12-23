@@ -6,9 +6,16 @@ import {
   DEFAULT_GAME_CONFIG,
   FATE_EVENTS,
   FATE_STAR_CHASE_STEPS,
+  GAMBLE_SUCCESS_MIN_ROLL,
   HAZARD_EVENT_MAP,
+  HAZARD_STREAK_BONUS_PER_STACK,
+  LEADER_BOUNTY_REWARD_CASH,
+  MAX_DEFENSE_EQUIPPED,
   PLAYER_COLORS,
+  REVENGE_BONUS_STEPS,
+  REVENGE_TURNS_GRANTED,
   RISK_BRANCH_BONUS_MULTIPLIER,
+  SHADOW_MERCHANT_BRIBE_DISCOUNT,
   SHOP_ITEM_MAP,
   SHOP_REFRESH_COST,
   SWAP_FINISH_SAFE_ZONE,
@@ -52,6 +59,7 @@ function createReadyEngine(configPatch?: Partial<GameConfig>, rng?: () => number
       randomTurnOrder: false,
       dynamicMap: false,
       enablePushLuck: false,
+      enableBlessings: false,
       ...configPatch,
     },
     { seed: 42, rng }
@@ -430,6 +438,7 @@ function createTeam2v2Engine(configPatch?: Partial<GameConfig>, rng?: () => numb
       dynamicMap: false,
       enablePushLuck: false,
       enableRiskBranches: false,
+      enableBlessings: false,
       ...configPatch,
     },
     { seed: 77, rng }
@@ -813,7 +822,13 @@ describe('双人组队玩法 (team_2v2) 核心规则', () => {
   it('奇遇星辰移位应保护已登顶/终点冲刺区玩家与队友，改为星光前冲追赶', () => {
     const astralIdx = FATE_EVENTS.findIndex((ev) => ev.effectKind === 'swap_with_leader');
     expect(astralIdx).toBeGreaterThanOrEqual(0);
-    const rngPickAstral = () => (astralIdx + 0.1) / FATE_EVENTS.length;
+    const totalWeight = FATE_EVENTS.reduce((sum, ev) => sum + (ev.weight ?? 10), 0);
+    const weightBefore = FATE_EVENTS.slice(0, astralIdx).reduce(
+      (sum, ev) => sum + (ev.weight ?? 10),
+      0
+    );
+    const astralWeight = FATE_EVENTS[astralIdx].weight ?? 10;
+    const rngPickAstral = () => (weightBefore + astralWeight * 0.5) / totalWeight;
 
     const engine = createTeam2v2Engine({ boardLength: 40 }, rngPickAstral);
     const p1 = engine.state.players[0]; // red
@@ -837,9 +852,345 @@ describe('双人组队玩法 (team_2v2) 核心规则', () => {
 
     const res = engine.handleAction(p1.id, { type: 'ROLL_DICE', mode: 'steady' });
     expect(res.ok).toBe(true);
+    expect(engine.state.phase).toBe('FATE_DECISION');
+
+    const spinRes = engine.handleAction(p1.id, { type: 'SPIN_FATE' });
+    expect(spinRes.ok).toBe(true);
+    expect(engine.state.lastFateSpin?.category).toBe('movement');
     expect(p2.position).toBe(finishIdx);
     expect(p3.position).toBe(finishIdx - 2);
     expect(p1.position).toBe(fateNodeIdx + FATE_STAR_CHASE_STEPS);
     expect(engine.state.lastFlight?.kind).toBe('shortcut_up');
+  });
+
+  it('防具行囊至多购买 3 件专项防具，剩余格位只能购买保命神器（战术卡独立不占防具位）', () => {
+    const state = GameEngine.createInitialState(makeSlots(2), {
+      ...DEFAULT_GAME_CONFIG,
+      startingCash: 3000,
+      inventoryLimit: 5,
+      shopTiming: 'anywhere',
+      randomTurnOrder: false,
+    });
+    const engine = new GameEngine(state);
+
+    // 连续购买 3 件专项防具均应成功
+    expect(engine.handleAction('p1', { type: 'SHOP_BUY', itemId: 'item_elemental_cloak' }).ok).toBe(true);
+    expect(engine.handleAction('p1', { type: 'SHOP_BUY', itemId: 'item_toxic_amulet' }).ok).toBe(true);
+    expect(engine.handleAction('p1', { type: 'SHOP_BUY', itemId: 'item_terrain_helmet' }).ok).toBe(true);
+    expect(engine.state.players[0].inventory.length).toBe(MAX_DEFENSE_EQUIPPED);
+
+    // 试图购买第 4 件专项防具必须被拦截
+    const fourthDefense = engine.handleAction('p1', { type: 'SHOP_BUY', itemId: 'item_ambush_pass' });
+    expect(fourthDefense.ok).toBe(false);
+    expect(fourthDefense.error).toContain(`最多携带 ${MAX_DEFENSE_EQUIPPED} 件`);
+
+    // 剩余行囊格位可以正常购买保命神器
+    expect(engine.handleAction('p1', { type: 'SHOP_BUY', itemId: 'item_omni_kit' }).ok).toBe(true);
+    expect(engine.handleAction('p1', { type: 'SHOP_BUY', itemId: 'item_chrono_anchor' }).ok).toBe(true);
+    expect(engine.state.players[0].inventory.length).toBe(5);
+
+    // 战术卡进入独立卡槽，不受防具上限和行囊已满限制
+    expect(engine.handleAction('p1', { type: 'SHOP_BUY', itemId: 'item_wind_scroll' }).ok).toBe(true);
+    expect(engine.state.players[0].tacticCards.length).toBe(1);
+
+    // 退掉 1 件专项防具后，可重新购入第 3 件专项防具
+    const firstDefenseId = engine.state.players[0].inventory[0].instanceId;
+    expect(engine.handleAction('p1', { type: 'SHOP_SELL', instanceId: firstDefenseId }).ok).toBe(true);
+    expect(engine.handleAction('p1', { type: 'SHOP_BUY', itemId: 'item_ambush_pass' }).ok).toBe(true);
+
+    // 进入局内满 3 防具开随身商店时，货架至少保底提供 2 件保命神器
+    expect(engine.handleAction('p1', { type: 'SHOP_DONE' }).ok).toBe(true);
+    expect(engine.handleAction('p2', { type: 'SHOP_DONE' }).ok).toBe(true);
+    expect(engine.handleAction('p1', { type: 'OPEN_ANYWHERE_SHOP' }).ok).toBe(true);
+    expect(engine.state.pendingAction?.type).toBe('PASSING_SHOP');
+    if (engine.state.pendingAction?.type === 'PASSING_SHOP') {
+      const survivalOffers = engine.state.pendingAction.offers.filter(
+        (o) => SHOP_ITEM_MAP[o.itemId]?.category === 'survival'
+      );
+      expect(survivalOffers.length).toBeGreaterThanOrEqual(2);
+    }
+  });
+
+  it('掠夺或补充道具超格/达防具上限时进入丢弃替换抉择，并严格校验专项防具 3 件上限', () => {
+    const engine = createReadyEngine({ inventoryLimit: 4, enableSabotageItems: true });
+    const p1 = engine.state.players[0];
+    const p2 = engine.state.players[1];
+
+    // p1 已有 3 件专项防具 + 1 件保命神器（行囊已满且防具已达上限），同时带 1 张盗宝飞狐
+    p1.inventory = [
+      { instanceId: 'd1', itemId: 'item_elemental_cloak', durability: 1, maxDurability: 2, acquiredRound: 1 },
+      { instanceId: 'd2', itemId: 'item_toxic_amulet', durability: 2, maxDurability: 2, acquiredRound: 1 },
+      { instanceId: 'd3', itemId: 'item_terrain_helmet', durability: 2, maxDurability: 2, acquiredRound: 1 },
+      { instanceId: 's1', itemId: 'item_omni_kit', durability: 1, maxDurability: 1, acquiredRound: 1 },
+    ];
+    p1.tacticCards = [
+      { instanceId: 'fox1', itemId: 'item_thief_fox', durability: 1, maxDurability: 1, acquiredRound: 1 },
+    ];
+    // p2 身上只有 1 件第 4 系专项防具
+    p2.inventory = [
+      { instanceId: 'p2_d4', itemId: 'item_ambush_pass', durability: 2, maxDurability: 2, acquiredRound: 1 },
+    ];
+    p2.tacticCards = [];
+
+    const stealRes = engine.handleAction(p1.id, {
+      type: 'USE_ITEM',
+      instanceId: 'fox1',
+      targetPlayerId: p2.id,
+    });
+    expect(stealRes.ok).toBe(true);
+    expect(engine.state.phase).toBe('ITEM_REPLACE_DECISION');
+    expect(engine.state.pendingAction?.type).toBe('ITEM_REPLACE_DECISION');
+    if (engine.state.pendingAction?.type === 'ITEM_REPLACE_DECISION') {
+      expect(engine.state.pendingAction.reason).toBe('defense_cap');
+      expect(engine.state.pendingAction.incomingItem.itemId).toBe('item_ambush_pass');
+    }
+
+    // 专项防具达上限时，禁止丢弃保命神器来换专项防具
+    const badDiscard = engine.handleAction(p1.id, {
+      type: 'RESOLVE_ITEM_REPLACE',
+      discardInstanceId: 's1',
+    });
+    expect(badDiscard.ok).toBe(false);
+
+    // 丢弃旧的 1 耐久专项防具 d1 换成新偷来的 item_ambush_pass
+    const okDiscard = engine.handleAction(p1.id, {
+      type: 'RESOLVE_ITEM_REPLACE',
+      discardInstanceId: 'd1',
+    });
+    expect(okDiscard.ok).toBe(true);
+    expect(engine.state.phase).toBe('TURN_ACTION');
+    expect(p1.inventory.map((i) => i.itemId)).toContain('item_ambush_pass');
+    expect(p1.inventory.map((i) => i.instanceId)).not.toContain('d1');
+    expect(
+      p1.inventory.filter((i) => SHOP_ITEM_MAP[i.itemId]?.category === 'defense').length
+    ).toBe(MAX_DEFENSE_EQUIPPED);
+
+    // 再测一次安全营地战术卡槽满时进入替换抉择，选择放弃后推进回合，且 AI 也能正常决策
+    const checkpointNode = engine.state.nodes.find((n) => n.type === 'checkpoint' && !n.isRiskBranch)!;
+    p1.tacticCards = [
+      { instanceId: 't1', itemId: 'item_wind_scroll', durability: 1, maxDurability: 1, acquiredRound: 1 },
+      { instanceId: 't2', itemId: 'item_twin_boots', durability: 1, maxDurability: 1, acquiredRound: 1 },
+    ];
+    p1.position = checkpointNode.index - 1;
+    p1.activeRollBuffs.remoteDiceValue = 1;
+    expect(engine.handleAction(p1.id, { type: 'ROLL_DICE', mode: 'steady' }).ok).toBe(true);
+    expect(engine.state.phase).toBe('ITEM_REPLACE_DECISION');
+    const aiDecision = AIController.decideAction(engine.state, p1.id);
+    expect(aiDecision?.action.type).toBe('RESOLVE_ITEM_REPLACE');
+
+    const skipRes = engine.handleAction(p1.id, {
+      type: 'RESOLVE_ITEM_REPLACE',
+      discardInstanceId: null,
+    });
+    expect(skipRes.ok).toBe(true);
+    expect(engine.state.phase).toBe('TURN_ACTION');
+    expect(engine.state.currentPlayerIndex).toBe(1);
+    expect(p1.tacticCards.map((c) => c.instanceId)).toEqual(['t1', 't2']);
+  });
+});
+
+describe('秘境祝福、悬赏连击、复仇疾行与随身商店防刷', () => {
+  it('开局整备未手选祝福时自动兜底锁定首项，且暗影商贩在随身商店同回合不可反复白嫖首刷免费', () => {
+    const state = GameEngine.createInitialState(
+      makeSlots(2),
+      {
+        ...DEFAULT_GAME_CONFIG,
+        startingCash: 500,
+        shopTiming: 'anywhere',
+        enableBlessings: true,
+        randomTurnOrder: false,
+        dynamicMap: false,
+      },
+      { seed: 101 }
+    );
+    const engine = new GameEngine(state);
+    const p1 = engine.state.players[0];
+    const p2 = engine.state.players[1];
+
+    expect(p1.prepBlessingChoices?.length).toBe(3);
+    expect(p1.blessingId).toBeNull();
+
+    // p1 未手选祝福直接出发，应自动锁定首项备选祝福
+    expect(engine.handleAction(p1.id, { type: 'SHOP_DONE' }).ok).toBe(true);
+    expect(p1.blessingId).toBe(p1.prepBlessingChoices![0]);
+    expect(engine.handleAction(p2.id, { type: 'SHOP_DONE' }).ok).toBe(true);
+    expect(p2.blessingId).toBe(p2.prepBlessingChoices![0]);
+
+    // 赋予 p1 暗影商贩祝福，测试随身商店首刷免费在同回合反复进出后不可重复白嫖
+    p1.blessingId = 'shadow_merchant';
+    p1.cash = 500;
+    expect(engine.handleAction(p1.id, { type: 'OPEN_ANYWHERE_SHOP' }).ok).toBe(true);
+    expect(engine.handleAction(p1.id, { type: 'SHOP_REFRESH' }).ok).toBe(true);
+    expect(p1.cash).toBe(500); // 第一次免费
+    expect(p1.freeRefreshUsedInShop).toBe(true);
+
+    // 离开随身商店再重新打开（同一回合），再次刷新应正常扣费
+    expect(engine.handleAction(p1.id, { type: 'SHOP_DONE' }).ok).toBe(true);
+    expect(p1.freeRefreshUsedInShop).toBe(true);
+    expect(engine.handleAction(p1.id, { type: 'OPEN_ANYWHERE_SHOP' }).ok).toBe(true);
+    expect(engine.handleAction(p1.id, { type: 'SHOP_REFRESH' }).ok).toBe(true);
+    expect(p1.cash).toBe(500 - SHOP_REFRESH_COST);
+  });
+
+  it('暗影商贩买命 7 折在服务端与 AI 决策中口径一致', () => {
+    const engine = createReadyEngine({ hazardVisibility: 'open', enableBlessings: true });
+    const p1 = engine.state.players[0];
+    p1.blessingId = 'shadow_merchant';
+
+    const midHazard = engine.state.nodes.find(
+      (n) =>
+        n.type === 'hazard' &&
+        !n.isRiskBranch &&
+        n.index >= Math.floor(engine.state.finishIndex * 0.55) &&
+        (HAZARD_EVENT_MAP[n.hazardId!]?.dangerLevel ?? 1) >= 2
+    )!;
+    const hz = HAZARD_EVENT_MAP[midHazard.hazardId!]!;
+    const progressRatio = (midHazard.progressRank ?? midHazard.index) / engine.state.finishIndex;
+    const req = computeBribeRequirement(hz.dangerLevel, progressRatio);
+    const discountedCost = Math.round(req.cashCost * SHADOW_MERCHANT_BRIBE_DISCOUNT);
+
+    // 让玩家仅持有“足够 7 折但不足原价”的金币，且去掉万能包以免 AI 优先用道具
+    p1.inventory = [
+      { instanceId: 'non_match', itemId: 'item_safety_doll', durability: 1, maxDurability: 1, acquiredRound: 1 },
+    ];
+    p1.cash = discountedCost;
+    expect(p1.cash).toBeLessThan(req.cashCost);
+
+    engine.state.phase = 'HAZARD_DECISION';
+    engine.state.pendingAction = {
+      type: 'HAZARD_DECISION',
+      playerId: p1.id,
+      nodeIndex: midHazard.index,
+      hazardId: hz.id,
+      chainDepth: 0,
+    };
+    p1.position = midHazard.index;
+
+    const aiDecision = AIController.decideAction(engine.state, p1.id);
+    expect(aiDecision?.action).toEqual({
+      type: 'RESOLVE_HAZARD',
+      useInstanceId: null,
+      mode: 'bribe',
+    });
+
+    const bribeRes = engine.handleAction(p1.id, aiDecision!.action);
+    expect(bribeRes.ok).toBe(true);
+    expect(p1.cash).toBe(0);
+  });
+
+  it('赌徒之魂生死骰满足 values+bonusSteps=totalSteps 契约，且队友近距联防也叠加连击赏金', () => {
+    // 固定 rng = 0.5 -> rawRoll = 4
+    const engine = createTeam2v2Engine({ enableBlessings: true, enableComebackMechanics: true }, () => 0.5);
+    const p1 = engine.state.players[0]; // red
+    const p3 = engine.state.players[2]; // red teammate
+
+    const lv2Hazard = engine.state.nodes.find(
+      (n) => n.type === 'hazard' && !n.isRiskBranch && HAZARD_EVENT_MAP[n.hazardId!]?.dangerLevel === 2
+    )!;
+    const hz = HAZARD_EVENT_MAP[lv2Hazard.hazardId!]!;
+    const minRoll = GAMBLE_SUCCESS_MIN_ROLL[hz.dangerLevel];
+
+    p1.blessingId = 'gambler_soul';
+    p1.position = lv2Hazard.index;
+    engine.state.phase = 'HAZARD_DECISION';
+    engine.state.pendingAction = {
+      type: 'HAZARD_DECISION',
+      playerId: p1.id,
+      nodeIndex: lv2Hazard.index,
+      hazardId: hz.id,
+      chainDepth: 0,
+    };
+
+    const gambleRes = engine.handleAction(p1.id, {
+      type: 'RESOLVE_HAZARD',
+      useInstanceId: null,
+      mode: 'gamble',
+    });
+    expect(gambleRes.ok).toBe(true);
+    expect(engine.state.lastDice?.values).toEqual([4]);
+    expect(engine.state.lastDice?.bonusSteps).toBe(1);
+    expect(engine.state.lastDice?.totalSteps).toBe(5);
+    expect(engine.state.lastDice?.gamble?.targetMin).toBe(minRoll);
+    expect(p1.hazardStreak).toBe(1);
+
+    // 紧接着通过队友近距借装联防化解第 2 次危机，应叠加到 2 连击并拿到连击赏金
+    p1.position = lv2Hazard.index;
+    p3.position = lv2Hazard.index;
+    p3.inventory = [
+      { instanceId: 'ally_omni', itemId: 'item_omni_kit', durability: 1, maxDurability: 1, acquiredRound: 1 },
+    ];
+    engine.state.phase = 'HAZARD_DECISION';
+    engine.state.pendingAction = {
+      type: 'HAZARD_DECISION',
+      playerId: p1.id,
+      nodeIndex: lv2Hazard.index,
+      hazardId: hz.id,
+      chainDepth: 0,
+    };
+    const cashBefore = p1.cash;
+    const assistRes = engine.handleAction(p1.id, {
+      type: 'RESOLVE_HAZARD',
+      useInstanceId: 'ally_omni',
+      mode: 'ally_assist',
+    });
+    expect(assistRes.ok).toBe(true);
+    expect(p1.hazardStreak).toBe(2);
+    expect(p1.cash).toBe(cashBefore + hz.successBonusCash + HAZARD_STREAK_BONUS_PER_STACK);
+  });
+
+  it('命中领跑悬赏获得悬赏奖金，且中后段被击飞回起点触发复仇疾行', () => {
+    const engine = createReadyEngine({
+      enableComebackMechanics: true,
+      enableSabotageItems: true,
+      penaltyMode: 'return_start',
+      restartSubsidy: 200,
+    });
+    const p1 = engine.state.players[0];
+    const p2 = engine.state.players[1];
+
+    // p2 领先 p1 超过 4 格触发悬赏，p1 用狂风号角吹退 p2 应斩获悬赏金
+    p1.position = 2;
+    p2.position = 15;
+    p1.tacticCards = [
+      { instanceId: 'horn1', itemId: 'item_gust_horn', durability: 1, maxDurability: 1, acquiredRound: 1 },
+    ];
+    const cashBefore = p1.cash;
+    expect(
+      engine.handleAction(p1.id, {
+        type: 'USE_ITEM',
+        instanceId: 'horn1',
+        targetPlayerId: p2.id,
+      }).ok
+    ).toBe(true);
+    expect(p1.cash).toBe(cashBefore + LEADER_BOUNTY_REWARD_CASH);
+
+    // p1 在中后段（progressRank >= 10）认栽回起点，应激活复仇疾行且下次掷骰自动加步
+    const farHazard = engine.state.nodes.find(
+      (n) => n.type === 'hazard' && !n.isRiskBranch && (n.progressRank ?? n.index) >= 12
+    )!;
+    p1.position = farHazard.index;
+    p1.inventory = [];
+    engine.state.phase = 'HAZARD_DECISION';
+    engine.state.pendingAction = {
+      type: 'HAZARD_DECISION',
+      playerId: p1.id,
+      nodeIndex: farHazard.index,
+      hazardId: farHazard.hazardId!,
+      chainDepth: 0,
+    };
+    expect(
+      engine.handleAction(p1.id, { type: 'RESOLVE_HAZARD', useInstanceId: null, mode: 'accept' }).ok
+    ).toBe(true);
+    expect(p1.position).toBe(0);
+    expect(p1.revengeTurns).toBe(REVENGE_TURNS_GRANTED);
+
+    // 离开起点重整商店并轮回 p1，掷遥控 1 点应自动附加复仇步数
+    expect(engine.handleAction(p1.id, { type: 'SHOP_DONE' }).ok).toBe(true);
+    engine.state.currentPlayerIndex = 0;
+    engine.state.phase = 'TURN_ACTION';
+    p1.activeRollBuffs.remoteDiceValue = 1;
+    expect(engine.handleAction(p1.id, { type: 'ROLL_DICE', mode: 'steady' }).ok).toBe(true);
+    expect(engine.state.lastDice?.totalSteps).toBe(1 + REVENGE_BONUS_STEPS);
+    expect(p1.revengeTurns).toBe(REVENGE_TURNS_GRANTED - 1);
   });
 });

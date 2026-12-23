@@ -113,13 +113,27 @@ export interface HazardEventDef {
 export type FateEffectKind =
   | 'gain_cash'
   | 'all_gain_cash'
+  | 'progress_cash'
+  | 'generous_cash'
   | 'advance_steps'
   | 'retreat_steps'
+  | 'swap_with_leader'
   | 'free_random_item'
   | 'repair_all_items'
-  | 'swap_with_leader'
+  | 'free_random_tactic'
+  | 'open_mobile_shop'
+  | 'tax_richest_to_self'
   | 'steal_cash_leader'
-  | 'tax_richest_to_self';
+  | 'web_ahead_enemies'
+  | 'drop_banana_leader'
+  | 'grant_double_dice'
+  | 'grant_glide_skip'
+  | 'grant_streak_boost'
+  | 'free_omni_kit'
+  | 'gamble_wheel'
+  | 'robin_hood_balance'
+  | 'magnet_steal_item'
+  | 'random_lightning_push';
 
 /** 随机奇遇事件配置定义 */
 export interface FateEventDef {
@@ -128,6 +142,12 @@ export interface FateEventDef {
   emoji: string;
   effectKind: FateEffectKind;
   value: number;
+  /** 附带金币奖励（如秘境隐道顺手捡金） */
+  bonusCash?: number;
+  /** 奇遇稀有度（影响转盘揭晓边框光效） */
+  rarity?: ItemRarity;
+  /** 加权抽取权重（默认 10，稀有/传说略低） */
+  weight?: number;
   description: string;
 }
 
@@ -267,6 +287,19 @@ export interface TeamBondState {
   usedCount: number;
 }
 
+/** 开局秘境祝福流派标识 */
+export type BlessingId = 'gambler_soul' | 'bounty_hunter' | 'road_bully' | 'shadow_merchant';
+
+/** 开局秘境祝福配置定义 */
+export interface BlessingDef {
+  id: BlessingId;
+  name: string;
+  emoji: string;
+  tagline: string;
+  description: string;
+  badgeClass: string;
+}
+
 /** 房间与对局完整规则配置（全由 config 驱动） */
 export interface GameConfig {
   /** 玩法模式：个人混战 / 双人组队 */
@@ -307,6 +340,10 @@ export interface GameConfig {
   enableRiskBranches: boolean;
   /** 是否开启贪心连掷（Push Your Luck）机制 */
   enablePushLuck: boolean;
+  /** 是否开启开局三选一秘境祝福（肉鸽流派天赋） */
+  enableBlessings: boolean;
+  /** 是否开启第一名悬赏、危机连击赏金与回起点复仇疾行 */
+  enableComebackMechanics: boolean;
   /** 是否打乱开局行动顺序 */
   randomTurnOrder: boolean;
   /** 限时总轮数（0 为不限轮数直到有人登顶） */
@@ -354,6 +391,13 @@ export interface DiceRollEvent {
   totalSteps: number;
   isRemote?: boolean;
   label?: string;
+  /** 搏命硬闯生死骰专属元数据（用于慢放刹停与结果演出） */
+  gamble?: {
+    targetMin: number;
+    success: boolean;
+    nearMiss: boolean;
+    bonusApplied?: boolean;
+  };
 }
 
 /** 棋子逐格走步路径事件（用于前端一步步跳格跟拍） */
@@ -410,6 +454,31 @@ export interface EventOutcomeCard {
   extraNote?: string;
 }
 
+/** 奇遇转盘六大类扇区标识 */
+export type FateCategory = 'wealth' | 'movement' | 'gear' | 'mischief' | 'blessing' | 'chaos';
+
+/** 全员可见的奇遇转盘抽奖演出事件 */
+export interface FateSpinEvent {
+  seq: number;
+  playerId: string;
+  playerName: string;
+  playerAvatar: string;
+  playerAvatarImage?: string | null;
+  playerColor: string;
+  nodeIndex: number;
+  /** 转盘最终落定的大类区域 */
+  category: FateCategory;
+  /** 具体抽中的奇遇事件信息 */
+  eventId: string;
+  eventTitle: string;
+  eventEmoji: string;
+  eventDescription: string;
+  eventRarity?: ItemRarity;
+  /** 结算结果摘要胶囊 */
+  outcomeSummary: string;
+  outcomeTone: 'good' | 'bad' | 'gold' | 'neutral';
+}
+
 /** 全服横幅广播事件 */
 export interface BroadcastEvent {
   seq: number;
@@ -420,17 +489,33 @@ export interface BroadcastEvent {
 
 /** 游戏阶段 */
 export type GamePhase =
-  | 'PREP_SHOP'          // 开局全员并发整备商店
-  | 'TURN_ACTION'        // 回合行动中（可使用战术卡或选择稳步/狂飙掷骰）
-  | 'PASSING_SHOP'       // 路过或停靠商店格，采购后恢复剩余步数或结束结算
-  | 'BRANCH_DECISION'    // 途经秘境险道岔路口，选择走近道险路还是安全大道
-  | 'COLLISION_DECISION' // 与对手狭路相逢同格，选择踹飞或顺手劫财
-  | 'HAZARD_DECISION'    // 踩到意外格，选择防具/搏命赌骰/买命退格/认栽
-  | 'SLIDE_DECISION'     // 踩到坠落滑梯且持有飞岩钩爪，等待选择是否勾住保命
-  | 'PUSH_LUCK_DECISION' // 停在宝箱/营地安全格后，选择见好就收或贪心再掷一次
-  | 'ALLY_MEET_DECISION' // 与队友同格相逢，选择合力鼓舞或赠予装备
-  | 'PIONEER_ASSIST'     // 双人冲线模式下已登顶玩家回合：先驱守望援助队友
-  | 'GAME_OVER';         // 分出胜负
+  | 'PREP_SHOP'             // 开局全员并发整备商店
+  | 'TURN_ACTION'           // 回合行动中（可使用战术卡或选择稳步/狂飙掷骰）
+  | 'PASSING_SHOP'          // 路过或停靠商店格，采购后恢复剩余步数或结束结算
+  | 'BRANCH_DECISION'       // 途经秘境险道岔路口，选择走近道险路还是安全大道
+  | 'COLLISION_DECISION'    // 与对手狭路相逢同格，选择踹飞或顺手劫财
+  | 'HAZARD_DECISION'       // 踩到意外格，选择防具/搏命赌骰/买命退格/认栽
+  | 'SLIDE_DECISION'        // 踩到坠落滑梯且持有飞岩钩爪，等待选择是否勾住保命
+  | 'PUSH_LUCK_DECISION'    // 停在宝箱/营地安全格后，选择见好就收或贪心再掷一次
+  | 'FATE_DECISION'         // 踩到星象奇遇格，全员可见奇遇转盘等待当前玩家点击开转
+  | 'ALLY_MEET_DECISION'    // 与队友同格相逢，选择合力鼓舞或赠予装备
+  | 'PIONEER_ASSIST'        // 双人冲线模式下已登顶玩家回合：先驱守望援助队友
+  | 'ITEM_REPLACE_DECISION' // 掠夺或补充获得道具超过格子数/防具上限，选择丢弃旧道具替换或放弃
+  | 'GAME_OVER';            // 分出胜负
+
+/** 掠夺或补充道具超格/达上限时的待替换上下文 */
+export interface PendingItemReplacement {
+  playerId: string;
+  incomingItem: OwnedItem;
+  slotKind: ItemSlotKind;
+  /** 超限原因：行囊格满 / 专项防具达 3 件上限 / 战术卡槽已满 */
+  reason: 'bag_full' | 'defense_cap' | 'tactic_full';
+  sourceTitle: string;
+  sourceEmoji: string;
+  sourceDetail: string;
+  /** 选择放弃新道具时的折现金币（0 表示仅放弃保留原装备） */
+  fallbackCash: number;
+}
 
 /** 等待玩家决策的交互上下文 */
 export type PendingAction =
@@ -493,7 +578,21 @@ export type PendingAction =
       type: 'PUSH_LUCK_DECISION';
       playerId: string;
       nodeIndex: number;
-    };
+    }
+  | {
+      type: 'FATE_DECISION';
+      playerId: string;
+      nodeIndex: number;
+      chainDepth: number;
+    }
+  | (PendingItemReplacement & {
+      type: 'ITEM_REPLACE_DECISION';
+      afterAction:
+        | { kind: 'return_turn_action' }
+        | { kind: 'advance_turn' }
+        | { kind: 'checkpoint_push_luck'; nodeIndex: number };
+      queuedReplacements?: PendingItemReplacement[];
+    });
 
 /** 局内战绩统计（用于终局复盘与趣味称号） */
 export interface PlayerMatchStats {
@@ -542,6 +641,11 @@ export interface PlayerState {
     remoteDiceValue?: number;
     glideSkip?: boolean;
   };
+  /** 奇遇赐福预约的下回合自动生效掷骰增益 */
+  pendingNextTurnBuffs?: {
+    doubleDice?: boolean;
+    glideSkip?: boolean;
+  };
   /** 身上被施加的负面状态 */
   debuffs: {
     slowCap?: number; // 下回合最多走 N 步（蛛网束缚）
@@ -556,6 +660,16 @@ export interface PlayerState {
   finishedAtFinish?: boolean;
   /** 单次商店内已向队友赠金次数 */
   shopTransferCount?: number;
+  /** 开局选择的秘境祝福流派 */
+  blessingId?: BlessingId | null;
+  /** 开局整备可选的秘境祝福列表（三选一） */
+  prepBlessingChoices?: BlessingId[];
+  /** 连续成功化解危机的连击层数 */
+  hazardStreak?: number;
+  /** 惨遭打回起点后获得的复仇疾行剩余回合数 */
+  revengeTurns?: number;
+  /** 当前进店是否已用过暗影商贩免费刷新 */
+  freeRefreshUsedInShop?: boolean;
   stats: PlayerMatchStats;
 }
 
@@ -588,6 +702,7 @@ export interface GameState {
   lastDice: DiceRollEvent | null;
   lastWalk: StepWalkEvent | null;
   lastEventCard: EventOutcomeCard | null;
+  lastFateSpin?: FateSpinEvent | null;
   lastBroadcast: BroadcastEvent | null;
   logs: GameLogEntry[];
   winnerId: string | null;
@@ -646,6 +761,7 @@ export type GameActionPayload =
   | { type: 'SHOP_BUY'; itemId: string; offerId?: string }
   | { type: 'SHOP_SELL'; instanceId: string }
   | { type: 'SHOP_REFRESH' }
+  | { type: 'SELECT_BLESSING'; blessingId: BlessingId }
   | { type: 'SHOP_DONE' }
   | { type: 'OPEN_ANYWHERE_SHOP' }
   | {
@@ -665,8 +781,10 @@ export type GameActionPayload =
   | { type: 'RESOLVE_BRANCH'; takeRiskBranch: boolean }
   | { type: 'RESOLVE_COLLISION'; choice: 'kick' | 'steal' }
   | { type: 'RESOLVE_PUSH_LUCK'; push: boolean }
+  | { type: 'SPIN_FATE' }
   | { type: 'RESOLVE_ALLY_MEET'; choice: 'inspire' | 'give_item'; instanceId?: string }
   | { type: 'RESOLVE_PIONEER_ASSIST'; choice: 'boost_roll' | 'grant_cash' | 'transfer_item'; instanceId?: string }
+  | { type: 'RESOLVE_ITEM_REPLACE'; discardInstanceId: string | null }
   | { type: 'TEAM_TRANSFER_CASH' }
   | { type: 'TEAM_ULTIMATE'; kind: TeamUltimateKind };
 

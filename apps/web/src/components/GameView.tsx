@@ -1,5 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BLESSING_MAP,
+  HAZARD_EVENT_MAP,
+  LEADER_BOUNTY_MIN_LEAD,
+  LEADER_BOUNTY_REWARD_CASH,
+  MAX_DEFENSE_EQUIPPED,
+  REVENGE_BONUS_STEPS,
   SHOP_ITEM_MAP,
   SWAP_FINISH_SAFE_ZONE,
   SWAP_SCROLL_MAX_DISTANCE,
@@ -10,6 +16,7 @@ import {
   TEAM_ULTIMATE_SUPPLY_CASH,
   type BroadcastEvent,
   type EventOutcomeCard,
+  type FateSpinEvent,
   type GameActionPayload,
   type GameState,
   type OwnedItem,
@@ -37,7 +44,7 @@ import {
   VolumeX,
   Zap,
 } from 'lucide-react';
-import { BoardCanvas } from './BoardCanvas';
+import { BoardCanvas, type FloatingTextItem, type LandingPreviewItem } from './BoardCanvas';
 import { type ActiveFlightAnim } from './FlightEffectsLayer';
 import { ShopModal } from './ShopModal';
 import { HazardModal } from './HazardModal';
@@ -45,6 +52,7 @@ import { BroadcastOverlay, CodexModal, VictoryModal } from './GameOverlays';
 import { GameGuideModal } from './GameGuideModal';
 import { DiceOverlay, type DiceAnimPayload } from './DiceOverlay';
 import { EventCardOverlay } from './EventCardOverlay';
+import { FateWheelModal } from './FateWheelModal';
 import { PlayerAvatar } from './PlayerAvatar';
 import { getDefenseCornerIcon, ItemDefenseBadges } from './ItemDefenseBadges';
 import { sound } from '../services/sound';
@@ -95,6 +103,7 @@ export function GameView({
   const [showUltimateModal, setShowUltimateModal] = useState(false);
   const [shopMinimized, setShopMinimized] = useState(false);
   const [pendingActiveItem, setPendingActiveItem] = useState<OwnedItem | null>(null);
+  const [hoveredRollMode, setHoveredRollMode] = useState<'steady' | 'sprint' | null>(null);
 
   // 演出编排状态：3D骰子 -> 逐格走步+跟拍 -> 飞线/3D事件结果卡 -> 弹窗交互
   const [diceAnim, setDiceAnim] = useState<DiceAnimPayload | null>(null);
@@ -108,8 +117,10 @@ export function GameView({
   const [waitingFlights, setWaitingFlights] = useState<ActiveFlightAnim[]>([]);
   const [flightFocusIndex, setFlightFocusIndex] = useState<number | null>(null);
   const [activeEventCard, setActiveEventCard] = useState<EventOutcomeCard | null>(null);
+  const [activeFateSpin, setActiveFateSpin] = useState<FateSpinEvent | null>(null);
   const [activeBroadcast, setActiveBroadcast] = useState<BroadcastEvent | null>(null);
   const [isStepBlocking, setIsStepBlocking] = useState(false);
+  const [floatingTexts, setFloatingTexts] = useState<FloatingTextItem[]>([]);
 
   const [rightTab, setRightTab] = useState<'players' | 'bag' | 'logs'>('players');
   const [mobilePanelMode, setMobilePanelMode] = useState<'collapsed' | 'compact' | 'expanded'>(
@@ -123,15 +134,86 @@ export function GameView({
   const lastWalkSeqRef = useRef<number>(game.lastWalk?.seq ?? 0);
   const lastFlightSeqRef = useRef<number>(latestServerFlightSeq);
   const lastCardSeqRef = useRef<number>(game.lastEventCard?.seq ?? 0);
+  const lastFateSpinSeqRef = useRef<number>(game.lastFateSpin?.seq ?? 0);
   const lastBroadcastSeqRef = useRef<number>(game.lastBroadcast?.seq ?? 0);
   const walkTimersRef = useRef<number[]>([]);
   const cardTimerRef = useRef<number | null>(null);
   const flightTimerRef = useRef<number | null>(null);
   const queuedCardRef = useRef<EventOutcomeCard | null>(null);
+  const queuedFateSpinRef = useRef<FateSpinEvent | null>(null);
   const queuedBroadcastRef = useRef<BroadcastEvent | null>(null);
   const waitingFlightsRef = useRef<ActiveFlightAnim[]>([]);
   const activeFlightRef = useRef<ActiveFlightAnim | null>(null);
   const activeEventCardRef = useRef<EventOutcomeCard | null>(null);
+  const activeFateSpinRef = useRef<FateSpinEvent | null>(null);
+  const floatingSeqRef = useRef<number>(0);
+  const floatingTimersRef = useRef<number[]>([]);
+  const prevPlayerSnapshotRef = useRef<
+    Record<string, { cash: number; streak: number; revenge: number }>
+  >({});
+
+  // 向指定棋子头顶推送一条自动淡出的即时飘字
+  const pushFloatingText = (
+    playerId: string,
+    text: string,
+    tone: FloatingTextItem['tone'],
+    delayMs = 0
+  ) => {
+    const id = `ft_${++floatingSeqRef.current}`;
+    setFloatingTexts((prev) => [...prev.slice(-15), { id, playerId, text, tone, delayMs }]);
+    const timer = window.setTimeout(() => {
+      setFloatingTexts((prev) => prev.filter((item) => item.id !== id));
+      floatingTimersRef.current = floatingTimersRef.current.filter((t) => t !== timer);
+    }, 1650 + delayMs);
+    floatingTimersRef.current.push(timer);
+  };
+
+  useEffect(() => {
+    return () => {
+      for (const timer of floatingTimersRef.current) {
+        window.clearTimeout(timer);
+      }
+      floatingTimersRef.current = [];
+    };
+  }, []);
+
+  // 监听玩家金币、危机连击与复仇疾行变化并触发棋子头顶飘字
+  useEffect(() => {
+    const prevMap = prevPlayerSnapshotRef.current;
+    const isFirstSnapshot = Object.keys(prevMap).length === 0;
+    const nextMap: Record<string, { cash: number; streak: number; revenge: number }> = {};
+
+    for (const p of game.players) {
+      const streak = p.hazardStreak ?? 0;
+      const revenge = p.revengeTurns ?? 0;
+      nextMap[p.id] = { cash: p.cash, streak, revenge };
+
+      if (isFirstSnapshot || game.phase === 'PREP_SHOP') continue;
+      const prev = prevMap[p.id];
+      if (!prev) continue;
+
+      let delay = 0;
+      const cashDelta = p.cash - prev.cash;
+      if (cashDelta > 0) {
+        pushFloatingText(p.id, `+${cashDelta}金`, 'gold', delay);
+        delay += 200;
+      } else if (cashDelta < 0) {
+        pushFloatingText(p.id, `${cashDelta}金`, 'danger', delay);
+        delay += 200;
+      }
+
+      if (streak > prev.streak && streak >= 2) {
+        pushFloatingText(p.id, `连击 ×${streak}`, 'combo', delay);
+        delay += 200;
+      }
+
+      if (revenge > 0 && prev.revenge === 0) {
+        pushFloatingText(p.id, '复仇疾行!', 'combo', delay);
+      }
+    }
+
+    prevPlayerSnapshotRef.current = nextMap;
+  }, [game.players, game.phase]);
 
   const syncWaitingFlights = (next: ActiveFlightAnim[]) => {
     waitingFlightsRef.current = next;
@@ -158,6 +240,34 @@ export function GameView({
       sound.playSlideOrFail();
     } else {
       sound.playSuccess();
+    }
+    // 飞行起飞时补充位移飘字反馈
+    if (flight.kind === 'return_start') {
+      pushFloatingText(flight.playerId, '击飞回起点!', 'danger', 80);
+    } else if (flight.kind === 'swap') {
+      pushFloatingText(flight.playerId, '空间换位!', 'info', 80);
+      if (flight.partnerId) {
+        pushFloatingText(flight.partnerId, '空间换位!', 'info', 80);
+      }
+    } else if (flight.kind === 'glide') {
+      pushFloatingText(flight.playerId, '滑翔越过!', 'good', 80);
+    } else if (flight.kind === 'slide_down') {
+      const dropSteps = Math.abs(flight.fromIndex - flight.toIndex);
+      if (dropSteps > 0) {
+        pushFloatingText(
+          flight.playerId,
+          flight.label.includes('退') || flight.label.includes('踹') || flight.label.includes('吹')
+            ? `击退 ${dropSteps}格`
+            : `坠落 -${dropSteps}格`,
+          'danger',
+          80
+        );
+      }
+    } else if (flight.kind === 'shortcut_up') {
+      const jumpSteps = Math.abs(flight.toIndex - flight.fromIndex);
+      if (jumpSteps > 0) {
+        pushFloatingText(flight.playerId, `飞跃 +${jumpSteps}格`, 'good', 80);
+      }
     }
     flightTimerRef.current = window.setTimeout(() => {
       finishFlight(flight.seq);
@@ -188,7 +298,8 @@ export function GameView({
     if (
       waitingFlightsRef.current.length > 0 &&
       !isStepBlockingRef.current &&
-      activeEventCardRef.current === null
+      activeEventCardRef.current === null &&
+      activeFateSpinRef.current === null
     ) {
       launchNextFlight();
       return;
@@ -196,6 +307,30 @@ export function GameView({
     activeFlightRef.current = null;
     setActiveFlight(null);
     setFlightFocusIndex(null);
+  };
+
+  // 关闭奇遇转盘演出并在同批次衔接待播放的飞行队列或事件卡
+  const dismissFateSpin = (expectedSeq?: number) => {
+    const cur = activeFateSpinRef.current;
+    if (!cur) return;
+    if (expectedSeq !== undefined && cur.seq !== expectedSeq) return;
+    activeFateSpinRef.current = null;
+    setActiveFateSpin(null);
+
+    pushFloatingText(
+      cur.playerId,
+      `${cur.eventEmoji} ${cur.outcomeSummary}`,
+      cur.outcomeTone === 'bad' ? 'danger' : cur.outcomeTone === 'good' ? 'good' : 'gold',
+      40
+    );
+
+    if (queuedCardRef.current) {
+      triggerQueuedEffects();
+      return;
+    }
+    if (activeFlightRef.current === null && waitingFlightsRef.current.length > 0) {
+      launchNextFlight();
+    }
   };
 
   // 关闭事件卡片并在同批次原子衔接待播放的飞行队列
@@ -215,10 +350,11 @@ export function GameView({
     }
   };
 
-  // 触发走步结束后的效果演出：有事件卡时先弹卡（待飞队列继续锁住起飞格），关卡后再起飞
+  // 触发走步结束后的效果演出：有奇遇转盘/事件卡时先展示（待飞队列继续锁住起飞格），收起后再起飞
   const triggerQueuedEffects = (speedOverride?: number) => {
+    const qFate = queuedFateSpinRef.current;
+    queuedFateSpinRef.current = null;
     const qCard = queuedCardRef.current;
-    queuedCardRef.current = null;
     const qBroadcast = queuedBroadcastRef.current;
     queuedBroadcastRef.current = null;
 
@@ -226,13 +362,56 @@ export function GameView({
       setActiveBroadcast(qBroadcast);
     }
 
+    if (qFate) {
+      activeFateSpinRef.current = qFate;
+      setActiveFateSpin(qFate);
+      return;
+    }
+
+    queuedCardRef.current = null;
     if (qCard) {
       activeEventCardRef.current = qCard;
       setActiveEventCard(qCard);
-      sound.playCardFlip();
+      if (
+        qCard.kind === 'hazard_success' ||
+        qCard.kind === 'anchor_save' ||
+        qCard.kind === 'hook_save' ||
+        qCard.kind === 'gamble_win'
+      ) {
+        sound.playGuardBlock();
+      } else if (
+        qCard.kind === 'hazard_fail' ||
+        qCard.kind === 'gamble_fail' ||
+        qCard.kind === 'bribe_escape'
+      ) {
+        sound.playGuardBreak();
+      } else {
+        sound.playCardFlip();
+      }
+
+      // 事件卡结算时同步给对应棋子头顶弹出状态飘字
+      const cardFloatMap: Partial<
+        Record<EventOutcomeCard['kind'], { text: string; tone: FloatingTextItem['tone'] }>
+      > = {
+        hazard_success: { text: '格挡化解!', tone: 'good' },
+        anchor_save: { text: '时空锚定!', tone: 'info' },
+        hook_save: { text: '钩爪保命!', tone: 'good' },
+        gamble_win: { text: '搏命暴击!', tone: 'combo' },
+        hazard_fail: { text: '未防住!', tone: 'danger' },
+        gamble_fail: { text: '搏命失败!', tone: 'danger' },
+        bribe_escape: { text: '破财免灾', tone: 'gold' },
+        collision_kick: { text: '猛撞踹飞!', tone: 'danger' },
+        collision_steal: { text: '顺手劫财!', tone: 'gold' },
+        banana_slip: { text: '踩蕉滑退!', tone: 'danger' },
+        shortcut_up: { text: '捷径飞跃!', tone: 'good' },
+      };
+      const floatMeta = cardFloatMap[qCard.kind];
+      if (floatMeta) {
+        pushFloatingText(qCard.playerId, floatMeta.text, floatMeta.tone, 100);
+      }
 
       const speed = speedOverride ?? (game.config.aiSpeed || 1);
-      const cardDurationMs = Math.max(1150, Math.round(2200 / Math.min(2, speed)));
+      const cardDurationMs = Math.max(1500, Math.round(2500 / Math.min(2, speed)));
       if (cardTimerRef.current) window.clearTimeout(cardTimerRef.current);
       cardTimerRef.current = window.setTimeout(() => {
         dismissEventCard(qCard.seq);
@@ -242,6 +421,7 @@ export function GameView({
 
     if (
       activeEventCardRef.current === null &&
+      activeFateSpinRef.current === null &&
       activeFlightRef.current === null &&
       waitingFlightsRef.current.length > 0
     ) {
@@ -249,12 +429,13 @@ export function GameView({
     }
   };
 
-  // 单一有序演出编排：3D 骰子 -> 棋子逐格跳步与落稳 -> 3D 事件结果卡 / 广播 -> 逐段飞线 -> 交互弹窗
+  // 单一有序演出编排：3D 骰子 -> 棋子逐格跳步与落稳 -> 奇遇转盘 / 3D 事件结果卡 / 广播 -> 逐段飞线 -> 交互弹窗
   useEffect(() => {
     const ld = game.lastDice;
     const lw = game.lastWalk;
     const newFlights = collectUnconsumedFlights(game, lastFlightSeqRef.current);
     const lc = game.lastEventCard;
+    const lf = game.lastFateSpin;
     const lb = game.lastBroadcast;
 
     const hasNewDice = Boolean(ld && ld.seq !== lastDiceSeqRef.current);
@@ -262,9 +443,19 @@ export function GameView({
     const hasNewWalk = Boolean(hasWalkSeq && lw && lw.path.length >= 2);
     const hasNewFlight = newFlights.length > 0;
     const hasNewCard = Boolean(lc && lc.seq !== lastCardSeqRef.current);
+    const hasNewFateSpin = Boolean(lf && lf.seq !== lastFateSpinSeqRef.current);
     const hasNewBroadcast = Boolean(lb && lb.seq !== lastBroadcastSeqRef.current);
 
-    if (!hasNewDice && !hasWalkSeq && !hasNewFlight && !hasNewCard && !hasNewBroadcast) return;
+    if (
+      !hasNewDice &&
+      !hasWalkSeq &&
+      !hasNewFlight &&
+      !hasNewCard &&
+      !hasNewFateSpin &&
+      !hasNewBroadcast
+    ) {
+      return;
+    }
 
     if (hasNewDice && ld) lastDiceSeqRef.current = ld.seq;
     if (hasWalkSeq && lw) lastWalkSeqRef.current = lw.seq;
@@ -275,6 +466,10 @@ export function GameView({
       lastCardSeqRef.current = lc.seq;
       queuedCardRef.current = lc;
     }
+    if (hasNewFateSpin && lf) {
+      lastFateSpinSeqRef.current = lf.seq;
+      queuedFateSpinRef.current = lf;
+    }
     if (hasNewBroadcast && lb) {
       lastBroadcastSeqRef.current = lb.seq;
       queuedBroadcastRef.current = lb;
@@ -282,7 +477,16 @@ export function GameView({
 
     const speed = game.config.aiSpeed || 1;
     const stepMs = Math.max(210, Math.round(380 / speed));
-    const diceWaitMs = hasNewDice ? Math.max(560, Math.round(1080 / speed)) : 0;
+    const isGambleDice = Boolean(hasNewDice && ld?.gamble);
+    const gambleSpeed = Math.min(2, speed);
+    const gambleRollMs = Math.max(420, Math.round(760 / gambleSpeed));
+    const gambleBrakeMs = Math.max(580, Math.round(920 / gambleSpeed));
+    const gambleResultMs = Math.max(760, Math.round(1150 / gambleSpeed));
+    const diceWaitMs = hasNewDice
+      ? isGambleDice
+        ? gambleRollMs + gambleBrakeMs + gambleResultMs
+        : Math.max(560, Math.round(1080 / speed))
+      : 0;
 
     if (hasNewWalk || hasNewDice) {
       clearWalkTimers();
@@ -296,6 +500,8 @@ export function GameView({
       }
       activeEventCardRef.current = null;
       setActiveEventCard(null);
+      activeFateSpinRef.current = null;
+      setActiveFateSpin(null);
       activeFlightRef.current = null;
       setActiveFlight(null);
       setFlightFocusIndex(null);
@@ -321,21 +527,49 @@ export function GameView({
             totalSteps: ld.totalSteps,
             isRemote: ld.isRemote,
             label: ld.label,
+            gamble: ld.gamble,
             stage: 'rolling',
           });
-          const rollPhaseMs = Math.max(320, Math.round(620 / speed));
-          const resultHoldMs = Math.max(240, Math.round(460 / speed));
 
-          walkTimersRef.current.push(
-            window.setTimeout(() => {
-              setDiceAnim((cur) => (cur?.seq === ld.seq ? { ...cur, stage: 'result' } : cur));
-            }, rollPhaseMs)
-          );
-          walkTimersRef.current.push(
-            window.setTimeout(() => {
-              setDiceAnim((cur) => (cur?.seq === ld.seq ? null : cur));
-            }, rollPhaseMs + resultHoldMs)
-          );
+          if (ld.gamble) {
+            const gambleMeta = ld.gamble;
+            walkTimersRef.current.push(
+              window.setTimeout(() => {
+                setDiceAnim((cur) => (cur?.seq === ld.seq ? { ...cur, stage: 'braking' } : cur));
+              }, gambleRollMs)
+            );
+            walkTimersRef.current.push(
+              window.setTimeout(() => {
+                setDiceAnim((cur) => (cur?.seq === ld.seq ? { ...cur, stage: 'result' } : cur));
+                if (gambleMeta.success) {
+                  sound.playGambleJackpot();
+                } else if (gambleMeta.nearMiss) {
+                  sound.playGambleNearMiss();
+                } else {
+                  sound.playGuardBreak();
+                }
+              }, gambleRollMs + gambleBrakeMs)
+            );
+            walkTimersRef.current.push(
+              window.setTimeout(() => {
+                setDiceAnim((cur) => (cur?.seq === ld.seq ? null : cur));
+              }, gambleRollMs + gambleBrakeMs + gambleResultMs)
+            );
+          } else {
+            const rollPhaseMs = Math.max(320, Math.round(620 / speed));
+            const resultHoldMs = Math.max(240, Math.round(460 / speed));
+
+            walkTimersRef.current.push(
+              window.setTimeout(() => {
+                setDiceAnim((cur) => (cur?.seq === ld.seq ? { ...cur, stage: 'result' } : cur));
+              }, rollPhaseMs)
+            );
+            walkTimersRef.current.push(
+              window.setTimeout(() => {
+                setDiceAnim((cur) => (cur?.seq === ld.seq ? null : cur));
+              }, rollPhaseMs + resultHoldMs)
+            );
+          }
         }
       }
 
@@ -407,6 +641,7 @@ export function GameView({
     game.lastWalk?.seq,
     latestServerFlightSeq,
     game.lastEventCard?.seq,
+    game.lastFateSpin?.seq,
     game.lastBroadcast?.seq,
   ]);
 
@@ -414,6 +649,7 @@ export function GameView({
     return () => {
       isStepBlockingRef.current = false;
       activeEventCardRef.current = null;
+      activeFateSpinRef.current = null;
       activeFlightRef.current = null;
       waitingFlightsRef.current = [];
       clearWalkTimers();
@@ -437,16 +673,32 @@ export function GameView({
   const hasUnconsumedCard = Boolean(
     game.lastEventCard && game.lastEventCard.seq !== lastCardSeqRef.current
   );
+  const hasUnconsumedFateSpin = Boolean(
+    game.lastFateSpin && game.lastFateSpin.seq !== lastFateSpinSeqRef.current
+  );
   const stepBlockingNow = isStepBlocking || hasUnconsumedDice || hasUnconsumedWalk;
 
-  // 在走步或 3D 结果卡片/待飞/飞行还没播完前，延后展示下一交互弹窗（避免提前盖住演出）
+  // 在走步或 3D 结果卡片/奇遇转盘/待飞/飞行还没播完前，延后展示下一交互弹窗（避免提前盖住演出）
   const modalBlocked =
     stepBlockingNow ||
     activeEventCard !== null ||
+    activeFateSpin !== null ||
     waitingFlights.length > 0 ||
     activeFlight !== null ||
     hasUnconsumedFlight ||
-    hasUnconsumedCard;
+    hasUnconsumedCard ||
+    hasUnconsumedFateSpin;
+
+  // 全员可见的奇遇转盘待开转状态（仅在走步落稳且无其他结果演出时弹出）
+  const pendingFateAction =
+    !modalBlocked &&
+    game.phase === 'FATE_DECISION' &&
+    game.pendingAction?.type === 'FATE_DECISION'
+      ? game.pendingAction
+      : null;
+  const pendingFatePlayer = pendingFateAction
+    ? game.players.find((p) => p.id === pendingFateAction.playerId) ?? null
+    : null;
 
   // 全生命周期死锁起飞位置：走步期锁起点；卡片/等待/未消费期间按飞行顺序把涉事棋子全部锁在起飞格
   const effectiveVisualPositions: Record<string, number> = { ...visualPositions };
@@ -510,11 +762,9 @@ export function GameView({
   const myRankPos = me
     ? Math.round(game.nodes[me.position]?.progressRank ?? me.position)
     : 0;
-  const tacticCardsCount = me?.tacticCards?.length ?? 0;
   const activeBagCount = me
     ? me.inventory.filter((it) => Boolean(SHOP_ITEM_MAP[it.itemId]?.activeEffect)).length
     : 0;
-  const activeItemsCount = tacticCardsCount + activeBagCount;
 
   const handleUseOwnedItem = (owned: OwnedItem) => {
     const def = SHOP_ITEM_MAP[owned.itemId];
@@ -533,7 +783,203 @@ export function GameView({
   const selectingBananaTile =
     pendingActiveItem !== null && pendingActiveDef?.targetType === 'tile';
 
+  // 回合切换或进入演出时自动清空骰子悬停落点预判
+  const canRollNow = Boolean(
+    me && isMyTurn && !modalBlocked && game.phase === 'TURN_ACTION' && !me.finishedAtFinish
+  );
+  useEffect(() => {
+    if (!canRollNow && hoveredRollMode !== null) {
+      setHoveredRollMode(null);
+    }
+  }, [canRollNow, hoveredRollMode]);
+
+  // 悬停稳步/狂飙骰子时推演潜在落点与风险标签
+  const landingPreviews = useMemo<LandingPreviewItem[]>(() => {
+    if (!canRollNow || !me || !hoveredRollMode) return [];
+
+    const buffs = me.activeRollBuffs;
+    const windBonus = buffs.windBonus ?? 0;
+    const revengeBonus = (me.revengeTurns ?? 0) > 0 ? REVENGE_BONUS_STEPS : 0;
+    const totalBonus = windBonus + revengeBonus;
+    const slowCap = me.debuffs.slowCap;
+
+    let baseMin = 1;
+    let baseMax = hoveredRollMode === 'steady' ? 3 : 6;
+    if (typeof buffs.remoteDiceValue === 'number' && buffs.remoteDiceValue >= 1) {
+      baseMin = buffs.remoteDiceValue;
+      baseMax = buffs.remoteDiceValue;
+    } else if (buffs.doubleDice) {
+      baseMin = 2;
+      baseMax = 12;
+    }
+
+    const isEnemyBananaTrap = (nodeIndex: number): boolean => {
+      const trap = game.nodes[nodeIndex]?.trap;
+      if (!trap || trap.itemId !== 'item_banana_trap') return false;
+      if (trap.ownerId === me.id) return false;
+      if (game.config.teamMode === 'team_2v2' && me.teamId) {
+        const owner = game.players.find((p) => p.id === trap.ownerId);
+        if (owner?.teamId === me.teamId) return false;
+      }
+      return true;
+    };
+
+    // 推演单次指定步数的最终落点索引（含沿途敌方香蕉皮提前截停）
+    const simulateTargetIndex = (steps: number): { targetIdx: number; interceptedByTrap: boolean } => {
+      let cur = me.position;
+      let dir: 1 | -1 = 1;
+      for (let s = 0; s < steps; s++) {
+        if (dir === 1) {
+          if (cur === game.finishIndex) {
+            if (game.config.finishRule === 'exact_bounce') {
+              dir = -1;
+              const prev = game.nodes[cur]?.prevIndex ?? Math.max(0, cur - 1);
+              cur = prev;
+            } else {
+              return { targetIdx: game.finishIndex, interceptedByTrap: false };
+            }
+          } else {
+            const node = game.nodes[cur];
+            const next = node?.nextIndex ?? Math.min(game.finishIndex, cur + 1);
+            cur = next;
+          }
+        } else {
+          const prev = game.nodes[cur]?.prevIndex ?? Math.max(0, cur - 1);
+          cur = prev;
+        }
+        if (cur === game.finishIndex && (game.config.finishRule === 'overshoot_win' || s === steps - 1)) {
+          return { targetIdx: game.finishIndex, interceptedByTrap: false };
+        }
+        if (isEnemyBananaTrap(cur)) {
+          return { targetIdx: cur, interceptedByTrap: s < steps - 1 };
+        }
+      }
+      return { targetIdx: cur, interceptedByTrap: false };
+    };
+
+    const groupedSteps = new Map<number, { steps: number[]; intercepted: boolean }>();
+    for (let raw = baseMin; raw <= baseMax; raw++) {
+      let total = raw + totalBonus;
+      if (typeof slowCap === 'number' && slowCap > 0) {
+        total = Math.min(total, slowCap);
+      }
+      total = Math.max(1, total);
+      const { targetIdx, interceptedByTrap } = simulateTargetIndex(total);
+      const entry = groupedSteps.get(targetIdx) ?? { steps: [], intercepted: false };
+      if (!entry.steps.includes(total)) entry.steps.push(total);
+      if (interceptedByTrap) entry.intercepted = true;
+      groupedSteps.set(targetIdx, entry);
+    }
+
+    const hasOmni = me.inventory.some((it) => SHOP_ITEM_MAP[it.itemId]?.countersAnyHazard);
+    const hasHook = me.inventory.some(
+      (it) => SHOP_ITEM_MAP[it.itemId]?.passiveKind === 'prevent_slide'
+    );
+    const coveredTags = new Set<string>();
+    for (const it of me.inventory) {
+      const def = SHOP_ITEM_MAP[it.itemId];
+      if (def?.countersTags) {
+        for (const t of def.countersTags) coveredTags.add(t);
+      }
+    }
+
+    const result: LandingPreviewItem[] = [];
+    for (const [nodeIndex, { steps, intercepted }] of groupedSteps.entries()) {
+      const node = game.nodes[nodeIndex];
+      if (!node) continue;
+      steps.sort((a, b) => a - b);
+      const stepsLabel =
+        steps.length === 1
+          ? `${steps[0]}步`
+          : steps[steps.length - 1] - steps[0] === steps.length - 1
+          ? `${steps[0]}~${steps[steps.length - 1]}步`
+          : `${steps.join('/')}步`;
+
+      const hasOpponent = game.players.some(
+        (p) =>
+          p.id !== me.id &&
+          !p.finishedAtFinish &&
+          p.position === nodeIndex &&
+          (!me.teamId || p.teamId !== me.teamId)
+      );
+
+      let tone: LandingPreviewItem['tone'] = 'safe';
+      let badge = '安全';
+
+      if (node.type === 'finish') {
+        tone = 'finish';
+        badge = '冲线夺冠';
+      } else if (isEnemyBananaTrap(nodeIndex)) {
+        tone = 'danger';
+        badge = intercepted ? '途经香蕉皮' : '香蕉皮';
+      } else if (node.type === 'slide_down') {
+        if (buffs.glideSkip) {
+          tone = 'safe';
+          badge = '滑翔越过';
+        } else if (hasHook) {
+          tone = 'warn';
+          badge = '钩爪可防';
+        } else {
+          tone = 'danger';
+          badge = '坠落滑梯';
+        }
+      } else if (node.type === 'hazard') {
+        const hz = node.hazardId ? HAZARD_EVENT_MAP[node.hazardId] : undefined;
+        const hiddenHazard =
+          (node.isRiskBranch && !node.revealed) ||
+          (game.config.hazardVisibility !== 'open' && !node.revealed);
+        if (buffs.glideSkip) {
+          tone = 'safe';
+          badge = '滑翔越过';
+        } else if (hiddenHazard || !hz) {
+          tone = 'warn';
+          badge = '未知暗雷';
+        } else if (hasOmni || coveredTags.has(hz.tag)) {
+          tone = 'safe';
+          badge = '可防住';
+        } else {
+          tone = 'danger';
+          badge = `${'★'.repeat(hz.dangerLevel)}无防具`;
+        }
+      } else if (node.type === 'shortcut_up') {
+        tone = 'good';
+        badge = '捷径飞跃';
+      } else if (node.type === 'treasure') {
+        tone = 'good';
+        badge = '宝箱';
+      } else if (node.type === 'shop') {
+        tone = 'good';
+        badge = '商栈';
+      } else if (node.type === 'checkpoint') {
+        tone = 'safe';
+        badge = hasOpponent ? '营地·撞人' : '营地';
+      } else if (node.type === 'fate') {
+        tone = 'warn';
+        badge = '奇遇';
+      } else if (hasOpponent) {
+        tone = 'good';
+        badge = '撞人/劫财';
+      }
+
+      result.push({ nodeIndex, stepsLabel, tone, badge });
+    }
+    return result;
+  }, [canRollNow, me, hoveredRollMode, game]);
+
   const isTeamMode = game.config.teamMode === 'team_2v2';
+  // 计算当前触发“第一名悬赏”的领跑玩家 ID（需开启悬赏连击与复仇且领先第二名达到阈值）
+  const leaderBountyPlayerId = useMemo(() => {
+    if (!game.config.enableComebackMechanics) return null;
+    const active = game.players.filter((p) => !p.finishedAtFinish);
+    if (active.length < 2) return null;
+    const ranked = active
+      .map((p) => ({
+        id: p.id,
+        rank: game.nodes[p.position]?.progressRank ?? p.position,
+      }))
+      .sort((a, b) => b.rank - a.rank);
+    return ranked[0].rank - ranked[1].rank >= LEADER_BOUNTY_MIN_LEAD ? ranked[0].id : null;
+  }, [game.config.enableComebackMechanics, game.players, game.nodes]);
   const myTeamMeta = isTeamMode && me?.teamId ? TEAM_META[me.teamId] : null;
   const myTeammate =
     isTeamMode && me?.teamId
@@ -704,6 +1150,9 @@ export function GameView({
               stepDurationMs={stepDurationMs}
               flightFocusIndex={flightFocusIndex}
               selectingTileMode={selectingBananaTile}
+              landingPreviews={landingPreviews}
+              floatingTexts={floatingTexts}
+              leaderBountyPlayerId={leaderBountyPlayerId}
               onFlightComplete={finishFlight}
               onSelectTile={(nodeIdx) => {
                 if (pendingActiveItem) {
@@ -773,7 +1222,7 @@ export function GameView({
           )}
 
           {me && (
-            <div className="flex shrink-0 items-center justify-between gap-2 rounded-2xl border border-amber-900/20 bg-white/95 px-3 py-2 shadow-sm">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-900/20 bg-white/95 px-3 py-2 shadow-sm">
               <div className="flex min-w-0 items-center gap-2">
                 <span
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border-2 border-white p-0.5 shadow-2xs sm:h-9 sm:w-9"
@@ -803,6 +1252,71 @@ export function GameView({
                 </div>
               </div>
 
+              {/* 底部常驻 2 槽快捷战术手牌栏 */}
+              <div className="flex min-w-0 flex-1 items-center justify-start gap-1.5 sm:justify-center">
+                {Array.from({ length: TACTIC_SLOT_LIMIT }, (_, slotIdx) => {
+                  const owned = me.tacticCards?.[slotIdx];
+                  const def = owned ? SHOP_ITEM_MAP[owned.itemId] : undefined;
+                  const canCastCard = Boolean(
+                    owned &&
+                      def?.activeEffect &&
+                      canRollNow &&
+                      !me.usedActiveThisTurn
+                  );
+                  const isPickingThis =
+                    owned !== undefined && pendingActiveItem?.instanceId === owned.instanceId;
+
+                  if (!owned || !def) {
+                    return (
+                      <div
+                        key={`empty_tactic_${slotIdx}`}
+                        title="独立战术卡槽：可在商店或安全营地获取竞速/互坑卡"
+                        className="flex h-10 min-w-[84px] max-w-[148px] flex-1 items-center justify-center rounded-xl border border-dashed border-stone-300/90 bg-stone-50/70 px-2 text-[10.5px] font-semibold text-stone-400"
+                      >
+                        战术槽 {slotIdx + 1} · 空
+                      </div>
+                    );
+                  }
+
+                  const isSabotage = def.category === 'sabotage';
+                  return (
+                    <button
+                      key={owned.instanceId}
+                      type="button"
+                      disabled={!canCastCard}
+                      title={`${def.name}：${def.description}`}
+                      onClick={() => {
+                        setHoveredRollMode(null);
+                        handleUseOwnedItem(owned);
+                      }}
+                      className={`group flex h-10 min-w-[96px] max-w-[172px] flex-1 items-center gap-1.5 rounded-xl border px-2 text-left transition ${
+                        isPickingThis
+                          ? 'cursor-pointer border-amber-500 bg-amber-100 text-amber-950 ring-2 ring-amber-400'
+                          : canCastCard
+                          ? isSabotage
+                            ? 'cursor-pointer border-rose-300 bg-gradient-to-r from-rose-50 to-fuchsia-50 text-rose-950 shadow-2xs hover:-translate-y-0.5 hover:border-rose-400 hover:shadow'
+                            : 'cursor-pointer border-sky-300 bg-gradient-to-r from-sky-50 to-cyan-50 text-sky-950 shadow-2xs hover:-translate-y-0.5 hover:border-sky-400 hover:shadow'
+                          : 'cursor-not-allowed border-stone-200 bg-stone-100/80 text-stone-400 opacity-75'
+                      }`}
+                    >
+                      <span className="shrink-0 text-base leading-none">{def.emoji}</span>
+                      <div className="min-w-0 flex-1 leading-tight">
+                        <div className="truncate text-[11px] font-extrabold">{def.name}</div>
+                        <div className="truncate text-[9.5px] opacity-80">
+                          {isPickingThis
+                            ? '点击棋盘选格…'
+                            : me.usedActiveThisTurn && isMyTurn
+                            ? '本回合已用卡'
+                            : canCastCard
+                            ? '点击立即使用'
+                            : def.shortDesc.replace(/^战术卡：/, '')}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
               <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
                 {selectingBananaTile && (
                   <button
@@ -818,7 +1332,7 @@ export function GameView({
                   !modalBlocked &&
                   game.phase === 'TURN_ACTION' &&
                   !me.usedActiveThisTurn &&
-                  activeItemsCount > 0 && (
+                  activeBagCount > 0 && (
                     <button
                       type="button"
                       onClick={() => {
@@ -828,7 +1342,7 @@ export function GameView({
                       className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl border border-sky-300 bg-sky-50 px-2.5 py-2 text-xs font-bold text-sky-800 hover:bg-sky-100"
                     >
                       <Zap className="h-3.5 w-3.5" />
-                      <span>战术({activeItemsCount})</span>
+                      <span>主动({activeBagCount})</span>
                     </button>
                   )}
 
@@ -873,8 +1387,19 @@ export function GameView({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => onAction({ type: 'ROLL_DICE', mode: 'steady' })}
-                      title="稳步精准骰：固定掷出 1~3 点，适合精准停靠或避雷"
+                      onMouseEnter={() => setHoveredRollMode('steady')}
+                      onMouseLeave={() =>
+                        setHoveredRollMode((prev) => (prev === 'steady' ? null : prev))
+                      }
+                      onFocus={() => setHoveredRollMode('steady')}
+                      onBlur={() =>
+                        setHoveredRollMode((prev) => (prev === 'steady' ? null : prev))
+                      }
+                      onClick={() => {
+                        setHoveredRollMode(null);
+                        onAction({ type: 'ROLL_DICE', mode: 'steady' });
+                      }}
+                      title="稳步精准骰：固定掷出 1~3 点，悬停可预览棋盘落点与风险"
                       className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-xl border border-sky-300 bg-sky-50 px-2.5 py-2 text-xs font-extrabold text-sky-900 shadow-2xs transition hover:bg-sky-100 sm:px-3"
                     >
                       <Target className="h-3.5 w-3.5 text-sky-600" />
@@ -882,8 +1407,19 @@ export function GameView({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onAction({ type: 'ROLL_DICE', mode: 'sprint' })}
-                      title="狂飙探险骰：掷出 1~6 点全速冲刺"
+                      onMouseEnter={() => setHoveredRollMode('sprint')}
+                      onMouseLeave={() =>
+                        setHoveredRollMode((prev) => (prev === 'sprint' ? null : prev))
+                      }
+                      onFocus={() => setHoveredRollMode('sprint')}
+                      onBlur={() =>
+                        setHoveredRollMode((prev) => (prev === 'sprint' ? null : prev))
+                      }
+                      onClick={() => {
+                        setHoveredRollMode(null);
+                        onAction({ type: 'ROLL_DICE', mode: 'sprint' });
+                      }}
+                      title="狂飙探险骰：掷出 1~6 点全速冲刺，悬停可预览棋盘落点与风险"
                       className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl bg-gradient-to-r from-amber-500 to-orange-600 px-3.5 py-2 text-xs font-black text-white shadow-md transition hover:brightness-105 sm:px-4 sm:py-2.5 sm:text-sm"
                     >
                       <Dices className="h-4 w-4 sm:h-5 sm:w-5" />
@@ -1058,6 +1594,33 @@ export function GameView({
                                   👑先驱
                                 </span>
                               )}
+                              {leaderBountyPlayerId === p.id && !p.finishedAtFinish && (
+                                <span
+                                  title={`重创或整蛊领跑者可斩获悬赏 +${LEADER_BOUNTY_REWARD_CASH} 金`}
+                                  className="rounded bg-rose-100 px-1 py-0.2 text-[9.5px] font-extrabold text-rose-700"
+                                >
+                                  🎯悬赏
+                                </span>
+                              )}
+                              {p.blessingId && BLESSING_MAP[p.blessingId] && (
+                                <span
+                                  title={`${BLESSING_MAP[p.blessingId].name}：${BLESSING_MAP[p.blessingId].description}`}
+                                  className={`rounded border px-1 py-0.2 text-[9.5px] font-bold ${BLESSING_MAP[p.blessingId].badgeClass}`}
+                                >
+                                  {BLESSING_MAP[p.blessingId].emoji}
+                                  {BLESSING_MAP[p.blessingId].name}
+                                </span>
+                              )}
+                              {(p.hazardStreak ?? 0) >= 2 && (
+                                <span className="rounded bg-orange-100 px-1 py-0.2 text-[9.5px] font-extrabold text-orange-700">
+                                  🔥{p.hazardStreak}连击
+                                </span>
+                              )}
+                              {(p.revengeTurns ?? 0) > 0 && (
+                                <span className="rounded bg-sky-100 px-1 py-0.2 text-[9.5px] font-extrabold text-sky-700">
+                                  ⚡复仇×{p.revengeTurns}
+                                </span>
+                              )}
                               {game.phase === 'PREP_SHOP' && (
                                 <span className="text-[10px] text-emerald-700">
                                   {p.prepReady ? '✓就绪' : '选装中'}
@@ -1108,9 +1671,7 @@ export function GameView({
                             const def = SHOP_ITEM_MAP[owned.itemId];
                             if (!def) return null;
                             const canUseNow =
-                              isMyTurn &&
-                              !stepBlockingNow &&
-                              game.phase === 'TURN_ACTION' &&
+                              canRollNow &&
                               !me.usedActiveThisTurn &&
                               Boolean(def.activeEffect);
                             return (
@@ -1143,9 +1704,20 @@ export function GameView({
 
                     {/* 防具与保命行囊 */}
                     <div>
-                      <div className="mb-1.5 flex items-center gap-1 text-[11px] font-extrabold text-emerald-900">
-                        <Backpack className="h-3.5 w-3.5 text-emerald-600" />
-                        防具与保命行囊 ({me.inventory.length}/{game.config.inventoryLimit})
+                      <div className="mb-1.5 flex items-center justify-between gap-1 text-[11px] font-extrabold text-emerald-900">
+                        <span className="inline-flex items-center gap-1">
+                          <Backpack className="h-3.5 w-3.5 text-emerald-600" />
+                          防具与保命行囊 ({me.inventory.length}/{game.config.inventoryLimit})
+                        </span>
+                        <span className="rounded-full bg-emerald-50 px-1.5 py-0.2 text-[10px] font-bold text-emerald-700">
+                          专项{' '}
+                          {
+                            me.inventory.filter(
+                              (it) => SHOP_ITEM_MAP[it.itemId]?.category === 'defense'
+                            ).length
+                          }
+                          /{MAX_DEFENSE_EQUIPPED}
+                        </span>
                       </div>
                       {me.inventory.length === 0 ? (
                         <div className="rounded-xl border border-dashed border-stone-200 py-3 text-center text-[11px] text-stone-400">
@@ -1157,9 +1729,7 @@ export function GameView({
                             const def = SHOP_ITEM_MAP[owned.itemId];
                             if (!def) return null;
                             const canUseNow =
-                              isMyTurn &&
-                              !stepBlockingNow &&
-                              game.phase === 'TURN_ACTION' &&
+                              canRollNow &&
                               !me.usedActiveThisTurn &&
                               Boolean(def.activeEffect);
                             const corner = getDefenseCornerIcon(def);
@@ -1386,6 +1956,10 @@ export function GameView({
             sound.playBuy();
             onAction({ type: 'SHOP_REFRESH' });
           }}
+          onSelectBlessing={(blessingId) => {
+            sound.playSuccess();
+            onAction({ type: 'SELECT_BLESSING', blessingId });
+          }}
           onTeamTransferCash={() => {
             sound.playBuy();
             onAction({ type: 'TEAM_TRANSFER_CASH' });
@@ -1537,6 +2111,9 @@ export function GameView({
               instanceId: payload.instanceId,
             })
           }
+          onResolveItemReplace={(discardInstanceId) =>
+            onAction({ type: 'RESOLVE_ITEM_REPLACE', discardInstanceId })
+          }
         />
       )}
 
@@ -1548,6 +2125,18 @@ export function GameView({
         card={activeEventCard}
         hasPendingFlight={waitingFlights.length > 0}
         onDismiss={() => dismissEventCard()}
+      />
+
+      {/* 全员可见的星象奇遇 6 大类抽奖转盘（待开转 + 旋转揭晓） */}
+      <FateWheelModal
+        pendingPlayer={pendingFatePlayer}
+        pendingNodeIndex={pendingFateAction?.nodeIndex ?? null}
+        isMyFateTurn={Boolean(me && pendingFateAction && pendingFateAction.playerId === me.id)}
+        activeSpin={activeFateSpin}
+        speed={game.config.aiSpeed || 1}
+        hasPendingFlight={waitingFlights.length > 0}
+        onSpin={() => onAction({ type: 'SPIN_FATE' })}
+        onComplete={(seq) => dismissFateSpin(seq)}
       />
 
       <BroadcastOverlay broadcast={activeBroadcast} />

@@ -118,6 +118,187 @@
   }
 }
 
+/* 防住/化解护盾合拢与未防住裂纹冲击 */
+@keyframes shieldPulse {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.95;
+  }
+  65% {
+    transform: scale(1.24);
+    opacity: 0.5;
+  }
+  100% {
+    transform: scale(1.42);
+    opacity: 0;
+  }
+}
+
+@keyframes breachDrop {
+  0% {
+    transform: perspective(1200px) translateY(-10px) rotateX(8deg) scale(1.03);
+  }
+  45% {
+    transform: perspective(1200px) translateY(8px) rotateX(-6deg) scale(0.97);
+  }
+  100% {
+    transform: perspective(1200px) translateY(0px) rotateX(0deg) scale(1);
+  }
+}
+
+@keyframes crownFloat3d {
+  0%, 100% {
+    transform: translate(-50%, -50%) translateZ(26px) rotateY(-12deg) translateY(0px);
+  }
+  50% {
+    transform: translate(-50%, -50%) translateZ(38px) rotateY(12deg) translateY(-6px);
+  }
+}
+
+@keyframes tileImpactDip {
+  0% {
+    transform: translateZ(0px) scale(1);
+  }
+  35% {
+    transform: translateZ(-10px) scale(0.92);
+  }
+  75% {
+    transform: translateZ(4px) scale(1.04);
+  }
+  100% {
+    transform: translateZ(0px) scale(1);
+  }
+}
+
+.animate-shield-pulse {
+  animation: shieldPulse 1.15s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-breach-drop {
+  animation: breachDrop 0.45s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-crown-float-3d {
+  animation: crownFloat3d 2.8s ease-in-out infinite;
+}
+
+.animate-tile-impact {
+  animation: tileImpactDip 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* 棋子头顶即时飘字上浮淡出动画 */
+@keyframes floatingTextUp {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.75);
+  }
+  16% {
+    opacity: 1;
+    transform: translateY(-4px) scale(1.08);
+  }
+  32% {
+    opacity: 1;
+    transform: translateY(-12px) scale(1);
+  }
+  78% {
+    opacity: 1;
+    transform: translateY(-34px) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-50px) scale(0.92);
+  }
+}
+
+.animate-floating-text {
+  animation: floatingTextUp 1.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* 生死骰慢放刹停、成功爆金光与差 1 点惜败晃动 */
+@keyframes diceBrakeSlow {
+  0%,
+  100% {
+    transform: translateY(0px) rotate(0deg) scale(1.04);
+  }
+  25% {
+    transform: translateY(-6px) rotate(-14deg) scale(1.08);
+  }
+  50% {
+    transform: translateY(1px) rotate(12deg) scale(1.02);
+  }
+  75% {
+    transform: translateY(-4px) rotate(-8deg) scale(1.06);
+  }
+}
+
+@keyframes gambleGoldBurst {
+  0% {
+    transform: scale(0.55);
+    opacity: 0.95;
+  }
+  55% {
+    transform: scale(1.38);
+    opacity: 0.72;
+  }
+  100% {
+    transform: scale(1.72);
+    opacity: 0;
+  }
+}
+
+@keyframes nearMissWobble {
+  0%,
+  100% {
+    transform: translateX(0) rotate(0deg);
+  }
+  18% {
+    transform: translateX(-10px) rotate(-5deg);
+  }
+  36% {
+    transform: translateX(9px) rotate(4.5deg);
+  }
+  54% {
+    transform: translateX(-7px) rotate(-3deg);
+  }
+  72% {
+    transform: translateX(5px) rotate(2deg);
+  }
+}
+
+.animate-dice-brake-slow {
+  animation: diceBrakeSlow 0.42s ease-in-out infinite;
+}
+
+.animate-gamble-gold-burst {
+  animation: gambleGoldBurst 0.95s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-near-miss-wobble {
+  animation: nearMissWobble 0.62s ease-in-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-shield-pulse,
+  .animate-breach-drop,
+  .animate-crown-float-3d,
+  .animate-tile-impact,
+  .animate-floating-text,
+  .animate-dice-brake-slow,
+  .animate-gamble-gold-burst,
+  .animate-near-miss-wobble,
+  .animate-card-3d-reveal,
+  .animate-card-3d-float,
+  .animate-card-shake,
+  .animate-piece-step-jump,
+  .animate-tile-ripple,
+  .animate-ray-spin,
+  .animate-dice-roll-2d,
+  .animate-dice-roll-2d-reverse,
+  .animate-dice-shadow-bounce {
+    animation: none !important;
+  }
+}
+
 @keyframes pieceShadowPulse {
   0% {
     transform: translate(-50%, -50%) scale(1.05);
@@ -279,4 +460,216 @@
 
 .animate-dropdown-pop {
   animation: dropdownPop 0.16s ease-out forwards;
+}
+
+/* ==================== 3D 棋盘地貌差异化材质与动态光效 ==================== */
+@keyframes lavaGlowPulse {
+  0%, 100% {
+    background-position: 0% 50%;
+    filter: brightness(1);
+  }
+  50% {
+    background-position: 100% 50%;
+    filter: brightness(1.12);
+  }
+}
+
+@keyframes toxicStreamFlow {
+  0% {
+    background-position: 0% 0%;
+  }
+  50% {
+    background-position: 100% 100%;
+  }
+  100% {
+    background-position: 0% 0%;
+  }
+}
+
+@keyframes astralShimmer {
+  0%, 100% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+}
+
+/* 天灾元素 1★~2★（橙色系，对应元素抗性防具） */
+.tile-surface-elemental {
+  background-image:
+    radial-gradient(circle at 28% 25%, rgba(255, 255, 255, 0.52), transparent 52%),
+    linear-gradient(145deg, #ffedd5 0%, #fed7aa 52%, #fdba74 100%);
+}
+
+/* 天灾元素 3★ 凹陷熔岩坑（深炽橙红动态脉动） */
+.tile-surface-lava {
+  background-image:
+    radial-gradient(circle at 30% 30%, rgba(251, 146, 60, 0.55), transparent 55%),
+    radial-gradient(circle at 75% 75%, rgba(234, 88, 12, 0.55), transparent 55%),
+    linear-gradient(135deg, #7c2d12 0%, #c2410c 48%, #ea580c 80%, #7c2d12 100%);
+  background-size: 170% 170%;
+  animation: lavaGlowPulse 3.6s ease-in-out infinite;
+}
+
+/* 毒瘴诅咒 1★~2★（紫罗兰色系，对应圣光净灵防具） */
+.tile-surface-toxic-soft {
+  background-image:
+    radial-gradient(circle at 28% 25%, rgba(255, 255, 255, 0.5), transparent 52%),
+    linear-gradient(145deg, #f3e8ff 0%, #e9d5ff 52%, #d8b4fe 100%);
+}
+
+/* 毒瘴诅咒 3★ 流淌毒沼坑（深紫罗兰动态流光） */
+.tile-surface-toxic {
+  background-image:
+    radial-gradient(circle at 25% 70%, rgba(192, 132, 252, 0.45), transparent 55%),
+    radial-gradient(circle at 75% 25%, rgba(168, 85, 247, 0.45), transparent 55%),
+    linear-gradient(135deg, #3b0764 0%, #6b21a8 52%, #7c3aed 100%);
+  background-size: 180% 180%;
+  animation: toxicStreamFlow 4.8s ease-in-out infinite;
+}
+
+/* 地形机关 1★~2★（天蓝色系，对应工程硬甲防具） */
+.tile-surface-terrain {
+  background-image:
+    repeating-linear-gradient(
+      -35deg,
+      rgba(2, 132, 199, 0.14) 0px,
+      rgba(2, 132, 199, 0.14) 6px,
+      transparent 6px,
+      transparent 14px
+    ),
+    linear-gradient(145deg, #e0f2fe 0%, #bae6fd 55%, #7dd3fc 100%);
+}
+
+/* 地形机关 3★ 裂隙险崖（深钢蓝色） */
+.tile-surface-terrain-high {
+  background-image:
+    repeating-linear-gradient(
+      -35deg,
+      rgba(186, 230, 253, 0.18) 0px,
+      rgba(186, 230, 253, 0.18) 6px,
+      transparent 6px,
+      transparent 14px
+    ),
+    linear-gradient(145deg, #0c4a6e 0%, #0369a1 55%, #0284c7 100%);
+}
+
+/* 盲盒未知陷阱（中性石纹灰） */
+.tile-surface-blind {
+  background-image:
+    repeating-linear-gradient(
+      -35deg,
+      rgba(120, 113, 108, 0.14) 0px,
+      rgba(120, 113, 108, 0.14) 6px,
+      transparent 6px,
+      transparent 14px
+    ),
+    radial-gradient(circle at 50% 50%, #e7e5e4 0%, #d6d3d1 65%, #a8a29e 100%);
+}
+
+/* 劫匪伏击 1★~2★（玫红色系，对应通行凭证防具） */
+.tile-surface-ambush {
+  background-image:
+    repeating-linear-gradient(
+      45deg,
+      rgba(190, 18, 60, 0.14) 0px,
+      rgba(190, 18, 60, 0.14) 5px,
+      transparent 5px,
+      transparent 12px
+    ),
+    linear-gradient(145deg, #ffe4e6 0%, #fecdd3 55%, #fda4af 100%);
+}
+
+/* 劫匪伏击 3★ 致命伏击（深绯红色） */
+.tile-surface-ambush-high {
+  background-image:
+    repeating-linear-gradient(
+      45deg,
+      rgba(254, 205, 211, 0.18) 0px,
+      rgba(254, 205, 211, 0.18) 5px,
+      transparent 5px,
+      transparent 12px
+    ),
+    linear-gradient(145deg, #881337 0%, #be123c 55%, #e11d48 100%);
+}
+
+/* 安全营地 / 神庙高台 */
+.tile-surface-temple {
+  background-image:
+    linear-gradient(160deg, rgba(255, 255, 255, 0.78) 0%, rgba(204, 251, 241, 0.85) 45%, rgba(94, 234, 212, 0.55) 100%);
+}
+
+/* 起点高台营地 */
+.tile-surface-start {
+  background-image:
+    linear-gradient(155deg, #10b981 0%, #059669 55%, #047857 100%);
+}
+
+/* 终点星陨黄金神坛 */
+.tile-surface-finish {
+  background-image:
+    linear-gradient(125deg, #fef08a 0%, #f59e0b 38%, #d97706 72%, #fde047 100%);
+  background-size: 200% 200%;
+  animation: astralShimmer 3.2s ease-in-out infinite;
+}
+
+/* 商店 / 宝箱鎏金木台 */
+.tile-surface-shop {
+  background-image:
+    linear-gradient(155deg, #fffbeb 0%, #fde68a 55%, #fcd34d 100%);
+}
+
+.tile-surface-treasure {
+  background-image:
+    radial-gradient(circle at 30% 25%, rgba(255, 255, 255, 0.7), transparent 48%),
+    linear-gradient(145deg, #fef9c3 0%, #fde047 55%, #eab308 100%);
+}
+
+/* 星象奇遇悬浮符文台（珍珠星辉淡金靛白，与紫色毒瘴陷阱明确区分） */
+.tile-surface-fate {
+  background-image:
+    radial-gradient(circle at 25% 25%, rgba(255, 255, 255, 0.8), transparent 45%),
+    linear-gradient(135deg, #fefce8 0%, #e0e7ff 52%, #c7d2fe 100%);
+  background-size: 180% 180%;
+  animation: astralShimmer 4.5s ease-in-out infinite;
+}
+
+/* 秘境险道悬浮栈道格 */
+.tile-surface-branch {
+  background-image:
+    repeating-linear-gradient(
+      90deg,
+      rgba(88, 28, 135, 0.14) 0px,
+      rgba(88, 28, 135, 0.14) 4px,
+      transparent 4px,
+      transparent 14px
+    ),
+    linear-gradient(145deg, #3b0764 0%, #581c87 55%, #4c1d95 100%);
+}
+
+/* 风洞捷径台 / 滑梯斜坡台 */
+.tile-surface-shortcut {
+  background-image:
+    linear-gradient(145deg, #ecfdf5 0%, #a7f3d0 55%, #34d399 100%);
+}
+
+.tile-surface-slide {
+  background-image:
+    repeating-linear-gradient(
+      -45deg,
+      rgba(225, 29, 72, 0.2) 0px,
+      rgba(225, 29, 72, 0.2) 7px,
+      rgba(255, 255, 255, 0.85) 7px,
+      rgba(255, 255, 255, 0.85) 14px
+    );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tile-surface-lava,
+  .tile-surface-toxic,
+  .tile-surface-finish,
+  .tile-surface-fate {
+    animation: none !important;
+  }
 }

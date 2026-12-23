@@ -115,11 +115,11 @@ const BOARD_LENGTH_OPTIONS: Array<CustomSelectOption<40 | 60 | 80>> = [
 ];
 
 const INVENTORY_LIMIT_OPTIONS: Array<CustomSelectOption<number>> = [
-  { value: 3, label: '背包 3 格', description: '极简携带，需要频繁取舍与淘汰旧道具' },
-  { value: 4, label: '背包 4 格', badge: '默认', description: '经典容量，兼顾危机防护与保命神器' },
-  { value: 5, label: '背包 5 格', description: '扩展行囊，多备一张加速或整蛊卡' },
-  { value: 6, label: '背包 6 格', description: '重装探险，轻松应对多系混合危机' },
-  { value: 8, label: '背包 8 格', description: '移动军火库，各类神装随心囤积' },
+  { value: 3, label: '背包 3 格', description: '极简携带，至多 3 件专项防具，需频繁取舍淘汰' },
+  { value: 4, label: '背包 4 格', badge: '默认', description: '经典容量，至多 3 件专项防具 + 剩余格配保命神器' },
+  { value: 5, label: '背包 5 格', description: '扩展行囊，至多 3 件专项防具，余位多备保命神器' },
+  { value: 6, label: '背包 6 格', description: '重装探险，至多 3 件专项防具 + 多件保命神器兜底' },
+  { value: 8, label: '背包 8 格', description: '豪华行囊，至多 3 件专项防具 + 各类保命神器随心囤' },
 ];
 
 const SLIDE_DENSITY_OPTIONS: Array<CustomSelectOption<GameConfig['slideDensity']>> = [
@@ -1170,6 +1170,8 @@ export function LobbyView({
                 [
                   ['enableRiskBranches', '🔀 秘境险道岔路'],
                   ['enablePushLuck', '🔥 贪心连掷冲刺'],
+                  ['enableBlessings', '✨ 开局肉鸽祝福'],
+                  ['enableComebackMechanics', '👑 悬赏连击与复仇'],
                   ['enableShortcuts', '🚀 正向风洞捷径'],
                   ['enableSabotageItems', '😈 互坑战术卡'],
                   ['chainTrigger', '🔗 飞落点连锁触发'],

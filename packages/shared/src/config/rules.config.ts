@@ -1,5 +1,7 @@
 import type {
   AIPersonality,
+  BlessingDef,
+  BlessingId,
   FinishRule,
   GameConfig,
   GameConfigPreset,
@@ -27,6 +29,9 @@ export const MAX_LOG_HISTORY = 120;
 
 /** 独立战术秘卡槽上限 */
 export const TACTIC_SLOT_LIMIT = 2;
+
+/** 专项防护装最大携带件数（无论背包总容量为多少，均固定最多 3 件，剩余格位留给保命神器） */
+export const MAX_DEFENSE_EQUIPPED = 3;
 
 /** 肉鸽动态刷新商店常量 */
 export const SHOP_REFRESH_COST = 50;
@@ -105,6 +110,59 @@ export const RISK_BRANCH_FORBID_BRIBE = true;
 export const PUSH_LUCK_BONUS_CASH = 100;
 export const PUSH_LUCK_FAIL_PENALTY_CASH = 100;
 
+/** 危机连击、第一名悬赏、复仇疾行与开局秘境祝福常量 */
+export const HAZARD_STREAK_BONUS_PER_STACK = 40;
+export const HAZARD_STREAK_MAX_STACK = 4;
+export const LEADER_BOUNTY_MIN_LEAD = 4;
+export const LEADER_BOUNTY_REWARD_CASH = 150;
+export const REVENGE_MIN_PROGRESS_RANK = 10;
+export const REVENGE_TURNS_GRANTED = 2;
+export const REVENGE_BONUS_STEPS = 2;
+export const GAMBLER_SOUL_EXTRA_BONUS = 80;
+export const ROAD_BULLY_EXTRA_CASH = 70;
+export const ROAD_BULLY_EXTRA_KICK = 1;
+export const SHADOW_MERCHANT_BRIBE_DISCOUNT = 0.7;
+
+/** 4 大开局肉鸽秘境祝福定义 */
+export const BLESSINGS: BlessingDef[] = [
+  {
+    id: 'gambler_soul',
+    name: '赌徒之魂',
+    emoji: '🎲',
+    tagline: '生死骰 +1 点 · 搏命赢额外 +80 金',
+    description: '搏命硬闯掷出的生死骰点数 +1（上限 6 点），且搏命成功时额外赢得 80 金币。',
+    badgeClass: 'bg-amber-100 text-amber-900 border-amber-400',
+  },
+  {
+    id: 'bounty_hunter',
+    name: '赏金猎人',
+    emoji: '🔥',
+    tagline: '危机连击赏金翻倍（每层 +80 金）',
+    description: '连续化解危机叠加的连击赏金翻倍，滚雪球赚金速度极快。',
+    badgeClass: 'bg-rose-100 text-rose-900 border-rose-400',
+  },
+  {
+    id: 'road_bully',
+    name: '暴躁路霸',
+    emoji: '💥',
+    tagline: '同格碰撞双效触发（踹飞顺手劫财）',
+    description: '同格狭路相逢时，选踹飞额外抢 70 金，选劫财额外把对手踹退 1 格。',
+    badgeClass: 'bg-orange-100 text-orange-900 border-orange-400',
+  },
+  {
+    id: 'shadow_merchant',
+    name: '暗影商贩',
+    emoji: '🕶️',
+    tagline: '每次进店首刷免费 · 买命打 7 折',
+    description: '每次进入商店首次刷新货架免费，且遭遇危机破财买命的金币费用享 7 折优惠。',
+    badgeClass: 'bg-violet-100 text-violet-900 border-violet-400',
+  },
+];
+
+export const BLESSING_MAP: Record<BlessingId, BlessingDef> = Object.fromEntries(
+  BLESSINGS.map((b) => [b.id, b])
+) as Record<BlessingId, BlessingDef>;
+
 /** 棋盘前方危机雷达扫描格数 */
 export const HAZARD_RADAR_LOOKAHEAD = 15;
 
@@ -155,6 +213,8 @@ export const DEFAULT_GAME_CONFIG: GameConfig = {
   enableSabotageItems: true,
   enableRiskBranches: true,
   enablePushLuck: true,
+  enableBlessings: true,
+  enableComebackMechanics: true,
   randomTurnOrder: true,
   maxRounds: 0,
   aiSpeed: 1,
@@ -184,6 +244,8 @@ export const GAME_CONFIG_PRESETS: GameConfigPreset[] = [
       enableSabotageItems: true,
       enableRiskBranches: true,
       enablePushLuck: true,
+      enableBlessings: true,
+      enableComebackMechanics: true,
     },
   },
   {
@@ -207,6 +269,8 @@ export const GAME_CONFIG_PRESETS: GameConfigPreset[] = [
       enableSabotageItems: true,
       enableRiskBranches: true,
       enablePushLuck: true,
+      enableBlessings: true,
+      enableComebackMechanics: true,
     },
   },
   {
@@ -231,6 +295,8 @@ export const GAME_CONFIG_PRESETS: GameConfigPreset[] = [
       enableSabotageItems: true,
       enableRiskBranches: true,
       enablePushLuck: true,
+      enableBlessings: true,
+      enableComebackMechanics: true,
     },
   },
   {
@@ -254,6 +320,8 @@ export const GAME_CONFIG_PRESETS: GameConfigPreset[] = [
       enableSabotageItems: false,
       enableRiskBranches: true,
       enablePushLuck: true,
+      enableBlessings: false,
+      enableComebackMechanics: false,
     },
   },
   {
@@ -279,6 +347,8 @@ export const GAME_CONFIG_PRESETS: GameConfigPreset[] = [
       enableSabotageItems: true,
       enableRiskBranches: true,
       enablePushLuck: true,
+      enableBlessings: true,
+      enableComebackMechanics: true,
     },
   },
 ];
@@ -453,6 +523,12 @@ export function sanitizeGameConfig(
       typeof src.enableRiskBranches === 'boolean' ? src.enableRiskBranches : base.enableRiskBranches,
     enablePushLuck:
       typeof src.enablePushLuck === 'boolean' ? src.enablePushLuck : base.enablePushLuck,
+    enableBlessings:
+      typeof src.enableBlessings === 'boolean' ? src.enableBlessings : base.enableBlessings,
+    enableComebackMechanics:
+      typeof src.enableComebackMechanics === 'boolean'
+        ? src.enableComebackMechanics
+        : base.enableComebackMechanics,
     randomTurnOrder: typeof src.randomTurnOrder === 'boolean' ? src.randomTurnOrder : base.randomTurnOrder,
     maxRounds: VALID_MAX_ROUNDS.has(maxRoundsRaw) ? (maxRoundsRaw as 0 | 15 | 20 | 30) : base.maxRounds,
     aiSpeed: VALID_AI_SPEEDS.has(aiSpeedRaw) ? (aiSpeedRaw as 1 | 1.5 | 2 | 3) : base.aiSpeed,
